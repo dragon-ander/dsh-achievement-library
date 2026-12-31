@@ -574,6 +574,78 @@ test('library route defaults text artifacts to model refinement and preserves op
   assert.equal(calls[1].useModel, false)
 })
 
+test('smart rename reopens the source session model for older local drafts', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'achievement-rename-test-'))
+  try {
+    const store = await new LibraryStore(root).init()
+    const draft = await store.create({
+      kind: 'note', title: '有乱码', summary: '确实是公式乱码，已修正。',
+      content: '## 修复结果\n所有公式改成纯 Unicode 文本，Word 中显示正常。',
+      category: 'docs', tags: ['公式'], whenToUse: '遇到 Word 公式乱码时',
+      sourceSessionId: 'old-session', sourceTitle: '油猴自动完成课程与题库获取',
+      generator: 'extractive', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    })
+    const events = [
+      { seq: 1, type: 'request/header', data: { header: { config: { provider: 'test', model: 'stub' } } } },
+    ]
+    let captured
+    const llm = {
+      stream(options) {
+        captured = options
+        return (async function* () {
+          yield {
+            type: 'text-delta',
+            text: JSON.stringify({ title: '公式乱码修复', summary: '修复 Word 公式乱码，并输出可读的 Unicode 文本。' }),
+          }
+          yield { type: 'usage', usage: { inputTokens: 24, outputTokens: 16, totalTokens: 40 } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    }
+    const ctx = {
+      get(name) {
+        if (name === 'llm') return llm
+        if (name === 'sessions') return { get: () => undefined }
+        if (name === 'sessionData') {
+          return {
+            async open(id, options) {
+              assert.equal(id, 'old-session')
+              assert.deepEqual(options, { mode: 'read' })
+              return { snapshotEvents: () => events, header: { cwd: 'C:\\old-work' } }
+            },
+          }
+        }
+        return undefined
+      },
+    }
+
+    const serviceWithoutModel = new LibraryService({
+      ctx: { get: (name) => (name === 'sessions' ? { get: () => undefined } : undefined) },
+      store,
+      ready: Promise.resolve(store),
+    })
+    await assert.rejects(
+      () => serviceWithoutModel.renameItem(draft.id),
+      (error) => error.code === 'NO_MODEL' && error.status === 409,
+    )
+    assert.equal(store.getItem(draft.id).title, '有乱码')
+
+    const service = new LibraryService({ ctx, store, ready: Promise.resolve(store) })
+    const renamed = await service.renameItem(draft.id)
+    assert.equal(captured.provider, 'test')
+    assert.equal(captured.model, 'stub')
+    assert.match(captured.messages[0].content[0].text, /重新起名称/)
+    assert.equal(renamed.item.title, '公式乱码修复')
+    assert.match(renamed.item.summary, /修复 Word 公式乱码/)
+    assert.equal(renamed.item.version, 2)
+    assert.equal(renamed.item.usage.totalTokens, 40)
+    assert.equal(renamed.item.generator, 'extractive')
+    assert.match(renamed.item.generationNote, /重命名/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('failed model attempts retain consumed usage on the local fallback', async () => {
   const excerpt = buildSkillExcerpt({
     events: [
