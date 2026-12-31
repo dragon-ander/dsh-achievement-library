@@ -1,0 +1,417 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { classifyByRules, inferTags, normalizeCategory } from '../lib/categories.js'
+import { buildExcerpt, buildSkillExcerpt, focusSearchTerms, parseTurnSpec } from '../lib/session-content.js'
+import { generateArtifact, localNote, localSkill } from '../lib/generator.js'
+import { LibraryStore, MAX_SELECTED_SKILLS } from '../lib/store.js'
+import { LibraryService } from '../lib/service.js'
+import { createLibraryTool } from '../lib/tool.js'
+import { estimateTokens, normalizeTags } from '../lib/text.js'
+
+test('rule-based classification and tags are deterministic', () => {
+  assert.equal(classifyByRules({ title: '季度复盘 PPT', summary: '汇报本季度项目成果', content: '说明汇报结构' }), 'report')
+  assert.equal(classifyByRules({ title: '分析销售数据', summary: '统计 xlsx 表格中的趋势', content: '生成图表' }), 'data')
+  assert.equal(classifyByRules({ title: '修复插件脚本', summary: '自动化部署接口', content: '运行测试' }), 'software')
+  assert.equal(classifyByRules({ title: '把功能按钮放到工具栏旁边', summary: '调整输入区界面控件', content: '按钮与菜单的布局讨论' }), 'software')
+  assert.equal(normalizeCategory('unknown'), 'other')
+  assert.deepEqual(normalizeTags(['#数据', '数据', '自动化', '']), ['数据', '自动化'])
+  assert.ok(inferTags({ title: '自动化周报', summary: '使用 PPT 与 xlsx', content: '' }).includes('自动化'))
+})
+
+test('session excerpts read text blocks and tool file paths', () => {
+  const events = [
+    { seq: 1, type: 'user/message', data: { content: [{ type: 'text', text: '帮我做一份季度复盘报告' }] } },
+    { seq: 2, type: 'tool/call', data: { name: 'write', arguments: '{"path":"C:\\\\work\\\\report.docx","content":"x"}' } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '# 季度复盘\n\n已完成报告，说明如下。' }] } } },
+  ]
+  const excerpt = buildExcerpt({ events, workspace: 'C:\\work' })
+  assert.equal(excerpt.goal, '帮我做一份季度复盘报告')
+  assert.match(excerpt.finalText, /季度复盘/)
+  assert.equal(excerpt.titleHint, '帮我做一份季度复盘报告')
+  assert.deepEqual(excerpt.toolNames, ['write'])
+  assert.ok(excerpt.files.some((file) => file.endsWith('report.docx')))
+  assert.equal(excerpt.sourceSeq, 3)
+})
+
+test('session excerpts ignore private reasoning and intermediate tool steps', () => {
+  const events = [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '前一个任务' }] } },
+    { seq: 3, type: 'tool/call', data: { turn: 1, name: 'write', arguments: '{"path":"C:\\\\tmp\\\\output.txt"}' } },
+    { seq: 4, type: 'assistant/message', data: { turn: 1, message: { content: [
+      { type: 'reasoning', text: 'SECRET REASONING should never be captured' },
+      { type: 'text', text: '前一个任务的最终答复。' },
+    ] } } },
+    { seq: 5, type: 'turn/start', data: { turn: 2 } },
+    { seq: 6, type: 'user/message', data: { content: [
+      { type: 'text', text: '当前任务：把按钮放到工具栏' },
+      { type: 'text', text: '<system-reminder>Time sampled for this request</system-reminder>' },
+    ] } },
+    { seq: 7, type: 'assistant/message', data: { turn: 2, message: { content: [
+      { type: 'reasoning', text: 'more private thinking' },
+      { type: 'text', text: '中间说明，附工具调用' },
+      { type: 'tool-call', id: 'x', name: 'read', arguments: '{}' },
+    ] } } },
+    { seq: 8, type: 'tool/call', data: { turn: 2, name: 'read', arguments: '{"path":"C:\\\\tmp\\\\input.txt"}' } },
+  ]
+  const excerpt = buildExcerpt({ events, title: '会话标题', workspace: 'C:\\tmp' })
+  assert.equal(excerpt.goal, '前一个任务')
+  assert.equal(excerpt.finalText, '前一个任务的最终答复。')
+  assert.doesNotMatch(excerpt.transcript, /SECRET REASONING|private thinking|中间说明/)
+  assert.equal(excerpt.files.includes('C:\\tmp\\output.txt'), true)
+  assert.equal(excerpt.files.includes('C:\\tmp\\input.txt'), false)
+
+  const latest = buildExcerpt({
+    events: [
+      { seq: 1, type: 'user/message', data: { content: [
+        { type: 'text', text: '把按钮放到工具栏旁边' },
+        { type: 'text', text: '<system-reminder>Time sampled: 2026-12-30</system-reminder>' },
+      ] } },
+      { seq: 2, type: 'assistant/message', data: { message: { content: [
+        { type: 'reasoning', text: 'private' },
+        { type: 'text', text: '可以放在完全权限右侧。' },
+      ] } } },
+    ],
+  })
+  assert.equal(latest.goal, '把按钮放到工具栏旁边')
+  assert.equal(latest.titleHint, '把按钮放到工具栏旁边')
+  assert.doesNotMatch(latest.goal, /system-reminder/)
+})
+
+test('skill scoping selects relevant turns or requested turns', () => {
+  const events = [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { content: '帮我准备季度复盘报告' } },
+    { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: [
+      { type: 'reasoning', text: 'hidden reasoning about quarterly report' },
+      { type: 'text', text: '先收集数据，再按模板生成季度复盘报告。' },
+    ] } } },
+    { seq: 4, type: 'turn/start', data: { turn: 2 } },
+    { seq: 5, type: 'user/message', data: { content: '把按钮放到工具栏右边' } },
+    { seq: 6, type: 'assistant/message', data: { turn: 2, message: { content: '可以放在完全权限右侧，并保留间距。' } } },
+    { seq: 7, type: 'turn/start', data: { turn: 3 } },
+    { seq: 8, type: 'user/message', data: { content: '把季度复盘流程整理成 SOP' } },
+    { seq: 9, type: 'assistant/message', data: { turn: 3, message: { content: '步骤一收集数据，步骤二核对数字，步骤三生成 PPT。' } } },
+  ]
+  const terms = focusSearchTerms('根据本会话中关于“季度复盘”的内容')
+  assert.ok(terms.includes('季度'))
+  assert.ok(terms.includes('复盘'))
+  assert.ok(!terms.includes('本会话'))
+
+  const related = buildSkillExcerpt({
+    events, scope: 'related', focus: '根据本会话中关于“季度复盘”的内容',
+    constraints: '不要包含具体业务数字', strict: true, workspace: 'C:\\work',
+  })
+  assert.deepEqual(related.usedTurns, [1, 3])
+  assert.match(related.goal, /季度复盘报告/)
+  assert.match(related.goal, /SOP/)
+  assert.equal(related.focus, '根据本会话中关于“季度复盘”的内容')
+  assert.equal(related.constraints, '不要包含具体业务数字')
+  assert.equal(related.strict, true)
+  assert.doesNotMatch(related.transcript, /hidden reasoning/)
+  assert.doesNotMatch(related.transcript, /工具栏/)
+
+  const latest = buildSkillExcerpt({ events, scope: 'latest' })
+  assert.deepEqual(latest.usedTurns, [3])
+  assert.match(latest.finalText, /步骤一收集数据/)
+  assert.doesNotMatch(latest.finalText, /季度复盘报告/)
+
+  const onlySecond = buildSkillExcerpt({ events, scope: 'turns', turns: '2', strict: false })
+  assert.deepEqual(onlySecond.usedTurns, [2])
+  assert.match(onlySecond.goal, /工具栏/)
+  assert.equal(onlySecond.strict, false)
+  assert.deepEqual(parseTurnSpec('2,4-5'), [2, 4, 5])
+
+  assert.throws(
+    () => buildSkillExcerpt({ events, scope: 'related', focus: '根据本会话中关于“火星基地建设”的内容' }),
+    (error) => error.code === 'NO_RELEVANT_CONTENT',
+  )
+  assert.throws(
+    () => buildSkillExcerpt({ events, scope: 'turns', turns: '9' }),
+    (error) => error.code === 'NO_MATCHING_TURNS',
+  )
+  assert.throws(() => parseTurnSpec('2;abc'), (error) => error.code === 'INVALID_TURNS')
+})
+
+test('local extraction costs zero model tokens', () => {
+  const excerpt = buildExcerpt({
+    events: [
+      { seq: 1, type: 'user/message', data: { content: '总结本季度销售数据并输出周报' } },
+      { seq: 2, type: 'assistant/message', data: { message: { content: '## 结论\n本季度销售额增长 12%。建议下周继续跟进重点客户。' } } },
+    ],
+    workspace: 'C:\\work',
+  })
+  const note = localNote(excerpt)
+  assert.equal(note.generator, 'extractive')
+  assert.equal(note.usage.totalTokens, 0)
+  assert.match(note.content, /本季度销售额增长/)
+  assert.ok(note.category === 'report' || note.category === 'data')
+  const skill = localSkill(excerpt)
+  assert.equal(skill.usage.totalTokens, 0)
+  assert.match(skill.content, /## 操作步骤/)
+  assert.ok(note.title.length > 0)
+})
+
+test('model refinement is bounded and falls back locally on failure', async () => {
+  const excerpt = buildExcerpt({
+    events: [
+      { seq: 1, type: 'user/message', data: { content: '写一个自动化周报流程' } },
+      { seq: 2, type: 'assistant/message', data: { message: { content: '# 周报流程\n1. 收集数据\n2. 生成报表\n3. 发送确认' } } },
+    ],
+  })
+  const model = { provider: 'test', model: 'stub' }
+  const successLlm = {
+    stream() {
+      return (async function* () {
+        const payload = {
+          title: '自动化周报流程', summary: '收集数据后生成周报并发送确认',
+          category: 'workflow', tags: ['周报', '自动化'], whenToUse: '每周整理数据并产出周报时',
+          content: '# 自动化周报流程\n\n## 适用场景\n每周汇总数据。\n\n## 步骤\n1. 收集数据。\n2. 生成报表。\n3. 检查并发送。\n\n## 验证\n核对数据完整性。',
+        }
+        yield { type: 'text-delta', text: JSON.stringify(payload) }
+        yield { type: 'usage', usage: { inputTokens: 123, outputTokens: 45, totalTokens: 168 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const refined = await generateArtifact({ kind: 'skill', excerpt, llm: successLlm, model })
+  assert.equal(refined.generator, 'model')
+  assert.equal(refined.usage.totalTokens, 168)
+  assert.equal(refined.category, 'workflow')
+  assert.ok(refined.tags.includes('周报'))
+  assert.match(refined.content, /## 步骤/)
+
+  const failingLlm = {
+    stream() {
+      return (async function* () {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TEST', message: 'provider down' } } }
+      })()
+    },
+  }
+  const fallback = await generateArtifact({ kind: 'skill', excerpt, llm: failingLlm, model })
+  assert.equal(fallback.generator, 'extractive')
+  assert.equal(fallback.usage.totalTokens, 0)
+  assert.match(fallback.generationNote, /降级/)
+
+  const localOnly = await generateArtifact({ kind: 'note', useModel: false, excerpt, llm: successLlm, model })
+  assert.equal(localOnly.generator, 'extractive')
+  assert.equal(localOnly.usage.totalTokens, 0)
+})
+
+test('Skill prompt carries focus, constraints, strictness and scoped turns', async () => {
+  const events = [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { content: '总结季度复盘流程' } },
+    { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: '# 季度复盘\n收集数据，核对数字，再生成 PPT。' } } },
+  ]
+  const excerpt = buildSkillExcerpt({
+    events, scope: 'related', focus: '根据本会话中关于“季度复盘”的内容',
+    constraints: '不要包含具体业务数字', strict: true,
+  })
+  let captured
+  const llm = {
+    stream(options) {
+      captured = options
+      return (async function* () {
+        const payload = {
+          title: '季度复盘流程', summary: '按步骤完成季度复盘', category: 'workflow',
+          tags: ['季度', '复盘'], whenToUse: '季度结束时',
+          content: '# 季度复盘流程\n\n## 适用场景\n季度结束时。\n\n## 步骤\n1. 收集数据。\n2. 核对并生成 PPT。',
+        }
+        yield { type: 'text-delta', text: JSON.stringify(payload) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  await generateArtifact({ kind: 'skill', excerpt, llm, model: { provider: 'test', model: 'stub' } })
+  const prompt = captured.messages[0].content[0].text
+  assert.match(prompt, /本次提炼要求/)
+  assert.match(prompt, /季度复盘/)
+  assert.match(prompt, /不要包含具体业务数字/)
+  assert.match(prompt, /严格依据/)
+  assert.match(prompt, /第 1 轮/)
+})
+
+test('library store versions, verifies, searches and persists selections', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'achievement-library-test-'))
+  try {
+    let clock = 0
+    const store = await new LibraryStore(root, { now: () => new Date(Date.UTC(2026, 11, 30, 12, 0, clock++)).toISOString() }).init()
+    const note = await store.create({
+      kind: 'note', title: '季度复盘', summary: '整理季度销售数据并生成复盘报告',
+      content: '## 结论\n本季度销售额增长 12%。', category: 'data', tags: ['数据'],
+      sourceSessionId: 'session-a', sourceTitle: '季度复盘会话', generator: 'extractive',
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, workspace: 'C:\\work-a',
+    })
+    assert.equal(note.version, 1)
+    assert.equal(note.status, 'draft')
+    assert.equal(store.hasVerified('C:\\work-a'), false)
+    assert.equal(store.search('销售', { workspace: 'C:\\work-a' }).length, 0)
+    await assert.rejects(() => store.setSelection('session-a', note.id, true), /只能选择 Skill/)
+
+    const verified = await store.update(note.id, { status: 'verified' })
+    assert.equal(verified.item.status, 'verified')
+    assert.equal(verified.changed, false)
+    assert.equal(store.hasVerified('C:\\work-a'), true)
+    assert.equal(store.search('销售', { workspace: 'C:\\work-a' }).length, 1)
+    assert.equal(store.search('这个季度的销售总结方法', { workspace: 'C:\\work-a' }).length, 1, 'Chinese bigrams retrieve non-exact phrases')
+    assert.equal(store.search('销售', { workspace: 'C:\\work-b' }).length, 1, 'global scope is visible everywhere')
+
+    const edited = await store.update(note.id, { content: '## 结论\n本季度销售额增长 15%，新增两个客户。' }, 'manual edit')
+    assert.equal(edited.changed, true)
+    assert.equal(edited.item.version, 2)
+    assert.equal(edited.item.versions.length, 2)
+
+    const skill = await store.create({
+      kind: 'skill', title: '周报自动化', summary: '每周自动整理数据并生成周报',
+      content: '# 周报自动化\n\n1. 收集数据。\n2. 生成周报。', category: 'workflow', tags: ['自动化'],
+      sourceSessionId: 'session-b', workspace: 'C:\\work-a',
+      requirements: {
+        focus: '根据本会话中关于“周报”的内容', constraints: '只提炼步骤', scope: 'related',
+        usedTurns: [2], matchedCount: 1, strict: true,
+      },
+    })
+    assert.ok(skill.skillName)
+    assert.ok(skill.skillFile)
+    assert.equal(skill.requirements.focus, '根据本会话中关于“周报”的内容')
+    assert.equal(skill.requirements.constraints, '只提炼步骤')
+    assert.deepEqual(skill.requirements.usedTurns, [2])
+    assert.equal(skill.requirements.strict, true)
+    const skillFile = await readFile(path.join(root, skill.skillFile), 'utf8')
+    assert.match(skillFile, /^---\nname: /)
+    await assert.rejects(() => store.setSelection('session-b', skill.id, true), /只有已验证/)
+    await store.update(skill.id, { status: 'verified', scope: 'workspace' })
+    assert.equal(store.search('自动化', { workspace: 'C:\\work-b' }).length, 0)
+    assert.equal(store.search('自动化', { workspace: 'C:\\work-a' }).length, 1)
+    await store.setSelection('session-b', skill.id, true)
+    assert.deepEqual(store.selectedSkills('session-b').map((item) => item.id), [skill.id])
+    await store.update(skill.id, { status: 'deprecated' })
+    assert.deepEqual(store.selectedSkills('session-b'), [])
+
+    await store.update(skill.id, { status: 'verified' })
+    for (let index = 0; index < MAX_SELECTED_SKILLS; index += 1) {
+      const extra = await store.create({ kind: 'skill', title: `技能 ${index}`, summary: '测试', content: `# 技能 ${index}\n\n步骤`, workspace: 'C:\\work-a' })
+      await store.update(extra.id, { status: 'verified' })
+      await store.setSelection('session-limit', extra.id, true)
+    }
+    const overflow = await store.create({ kind: 'skill', title: '超限技能', summary: '测试', content: '# 超限\n\n步骤', workspace: 'C:\\work-a' })
+    await store.update(overflow.id, { status: 'verified' })
+    await assert.rejects(() => store.setSelection('session-limit', overflow.id, true), /最多选择/)
+
+    const snapshot = store.snapshot()
+    assert.equal(snapshot.stats.skills, MAX_SELECTED_SKILLS + 2)
+    assert.equal(snapshot.categories.length, 8)
+    assert.ok(snapshot.stats.total >= 10)
+
+    const reloaded = await new LibraryStore(root).init()
+    assert.equal(reloaded.snapshot().stats.total, snapshot.stats.total)
+    assert.equal(reloaded.selectedSkills('session-b').length, 0)
+
+    await store.remove(skill.id)
+    assert.equal(store.snapshot().items.some((item) => item.id === skill.id), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('service generates a scoped Skill and persists its generation requirements', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'achievement-service-test-'))
+  try {
+    const store = await new LibraryStore(root).init()
+    const events = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: '写一个自动化周报流程' } },
+      { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: '# 周报流程\n1. 收集数据\n2. 生成报表\n3. 发送确认' } } },
+    ]
+    const live = {
+      header: { cwd: 'C:\\work' },
+      snapshotEvents: () => events,
+      requestHeader: () => ({ config: { provider: 'test', model: 'stub' } }),
+    }
+    let captured
+    const llm = {
+      stream(options) {
+        captured = options
+        return (async function* () {
+          const payload = {
+            title: '自动化周报流程', summary: '收集数据后生成周报并发送确认', category: 'workflow',
+            tags: ['周报', '自动化'], whenToUse: '每周整理数据并产出周报时',
+            content: '# 自动化周报流程\n\n## 适用场景\n每周汇总数据。\n\n## 步骤\n1. 收集数据。\n2. 生成报表。\n3. 检查并发送。\n\n## 验证\n核对数据完整性。',
+          }
+          yield { type: 'text-delta', text: JSON.stringify(payload) }
+          yield { type: 'usage', usage: { inputTokens: 200, outputTokens: 50, totalTokens: 250 } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    }
+    const ctx = {
+      get(name) {
+        if (name === 'sessions') return { get: (id) => (id === 'session-test' ? live : undefined) }
+        if (name === 'llm') return llm
+        return undefined
+      },
+    }
+    const service = new LibraryService({ ctx, store, ready: Promise.resolve(store) })
+    const result = await service.generate({
+      sessionId: 'session-test', kind: 'skill', sourceScope: 'related',
+      focus: '根据本会话中关于“周报流程”的内容', constraints: '只提炼步骤', strict: true,
+    })
+    assert.equal(result.item.kind, 'skill')
+    assert.equal(result.item.generator, 'model')
+    assert.equal(result.item.requirements.focus, '根据本会话中关于“周报流程”的内容')
+    assert.equal(result.item.requirements.constraints, '只提炼步骤')
+    assert.deepEqual(result.item.requirements.usedTurns, [1])
+    assert.equal(result.item.requirements.strict, true)
+    assert.equal(result.item.usage.totalTokens, 250)
+    assert.match(captured.messages[0].content[0].text, /只提炼步骤/)
+    assert.equal(store.snapshot().items.length, 1)
+
+    await assert.rejects(
+      () => service.generate({
+        sessionId: 'session-test', kind: 'skill', sourceScope: 'related',
+        focus: '根据本会话中关于“火星基地建设”的内容',
+      }),
+      (error) => error.code === 'NO_RELEVANT_CONTENT' && error.status === 422,
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('library tool returns compact search results and full content on get', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'achievement-tool-test-'))
+  try {
+    const store = await new LibraryStore(root).init()
+    const created = await store.create({
+      kind: 'note', title: '客户跟进方法', summary: '每周五整理重点客户并准备下一步跟进',
+      content: '## 方法\n每周五检查客户清单并列出三个下一步动作。', category: 'workflow', tags: ['客户', '跟进'],
+      workspace: 'C:\\work', scope: 'global',
+    })
+    await store.update(created.id, { status: 'verified' })
+    const service = {
+      async toolSearch(query, sessionId, limit) { return { ok: true, action: 'search', hits: store.search(query, { workspace: 'C:\\work', limit }) } },
+      async toolGet(id) { return { ok: true, action: 'get', item: store.getVisible(id, 'C:\\work') } },
+    }
+    const tool = createLibraryTool(service)
+    const found = await tool.execute({ action: 'search', query: '客户' }, { agent: { id: 'session-x' } })
+    assert.equal(found.hits.length, 1)
+    const searchText = tool.output.render({}, found)[0].text
+    assert.match(searchText, /客户跟进方法/)
+    assert.ok(searchText.length < 600, 'search results stay compact')
+    const got = await tool.execute({ action: 'get', id: created.id }, { agent: { id: 'session-x' } })
+    assert.match(got.item.content, /下一步动作/)
+    const getText = tool.output.render({}, got)[0].text
+    assert.match(getText, /每周五检查客户清单/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('token estimate scales with Chinese and ASCII text', () => {
+  assert.ok(estimateTokens('中文内容测试') >= 5)
+  assert.ok(estimateTokens('a'.repeat(400)) === 100)
+  assert.ok(estimateTokens('') === 0)
+})

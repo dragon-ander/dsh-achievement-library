@@ -1,0 +1,61 @@
+{
+  "name": "@local/dsh-achievement-library",
+  "version": "0.2.0",
+  "private": false,
+  "type": "module",
+  "description": "DSH 成果库：自动分类、会话成果沉淀、Skill 选择与轻量按需检索。",
+  "license": "MIT",
+  "author": "dragon-ander",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "achievement-library",
+    "skills",
+    "local-first"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dragon-ander/dsh-achievement-library.git"
+  },
+  "homepage": "https://github.com/dragon-ander/dsh-achievement-library#readme",
+  "bugs": {
+    "url": "https://github.com/dragon-ander/dsh-achievement-library/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    },
+    "name": "成果库 · Achievement Library",
+    "category": "ui"
+  },
+  "engines": {
+    "dsh": "^0.4.0-rc.2"
+  }
+}
