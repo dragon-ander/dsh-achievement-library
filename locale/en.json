@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Achievement Library",
-    "description": "Save session outcomes as classified local artifacts: draft compact text notes or reusable skills, select skills per conversation, and discover verified work through lightweight on-demand lookup. Adds a Library and Skills control beside the composer and a Library entry in the sidebar."
+    "description": "Save session outcomes as classified local artifacts: first scan the whole conversation for Skill candidates, then deeply refine the one you select (or save compact text notes), choose skills per conversation, and discover verified work through lightweight on-demand lookup. Adds a Library and Skills control beside the composer and a Library entry in the sidebar."
   }
 }

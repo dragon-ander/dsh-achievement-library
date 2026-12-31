@@ -4,7 +4,16 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { classifyByRules, inferTags, normalizeCategory } from '../lib/categories.js'
-import { buildExcerpt, buildSkillExcerpt, focusSearchTerms, listSessionTurns, parseTurnSpec } from '../lib/session-content.js'
+import {
+  buildExcerpt,
+  buildSkillExcerpt,
+  focusSearchTerms,
+  formatSessionEvidence,
+  listSessionEvidence,
+  listSessionTurns,
+  parseTurnSpec,
+} from '../lib/session-content.js'
+import { scanSkillCandidates } from '../lib/candidates.js'
 import { generateArtifact, localNote, localSkill } from '../lib/generator.js'
 import { LibraryStore, MAX_SELECTED_SKILLS } from '../lib/store.js'
 import { LibraryService } from '../lib/service.js'
@@ -80,6 +89,163 @@ test('session excerpts ignore private reasoning and intermediate tool steps', ()
   assert.equal(latest.goal, '把按钮放到工具栏旁边')
   assert.equal(latest.titleHint, '把按钮放到工具栏旁边')
   assert.doesNotMatch(latest.goal, /system-reminder/)
+})
+
+test('session evidence keeps all user messages, visible tool order and final-only turns', () => {
+  const events = [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { content: '第一轮要求' } },
+    { seq: 3, type: 'user/message', data: { content: '补充要求：保留原始数字' } },
+    { seq: 4, type: 'tool/call', data: { turn: 1, name: 'write', arguments: '{"path":"C:\\\\work\\\\report.docx"}' } },
+    { seq: 5, type: 'tool/call', data: { turn: 1, name: 'office_render', arguments: '{}' } },
+    { seq: 51, type: 'tool/call', data: { turn: 1, name: 'write', arguments: '{}' } },
+    { seq: 6, type: 'assistant/message', data: { turn: 1, message: { content: '第一轮最终交付：使用 Unicode 公式。' } } },
+    { seq: 7, type: 'turn/start', data: { turn: 2 } },
+    { seq: 8, type: 'user/message', data: { content: 'background job pwsh-abc (pwsh: echo ok) finished [status: completed, exit code: 0]' } },
+    { seq: 10, type: 'assistant/message', data: { turn: 2, message: { content: '通知轮最终成果：全部完成。' } } },
+    { seq: 11, type: 'turn/start', data: { turn: 3 } },
+    { seq: 12, type: 'user/message', data: { content: '第三轮纠正：不要使用旧模板' } },
+    { seq: 13, type: 'tool/call', data: { turn: 3, name: 'document_render', arguments: '{}' } },
+    { seq: 14, type: 'assistant/message', data: { turn: 3, message: { content: '第三轮最终答复：按新模板交付。' } } },
+  ]
+  const evidence = listSessionEvidence(events)
+  assert.equal(evidence.total, 3)
+  assert.equal(evidence.completed, 3)
+  assert.deepEqual(evidence.turns.map((turn) => turn.turn), [1, 2, 3])
+  assert.deepEqual(evidence.turns[0].users, ['第一轮要求', '补充要求：保留原始数字'])
+  assert.deepEqual(evidence.turns[0].toolSequence, ['write', 'office_render', 'write'])
+  assert.deepEqual(evidence.turns[1].users, [])
+  assert.match(evidence.turns[1].final, /通知轮最终成果/)
+  assert.equal(listSessionTurns(events).turns.find((turn) => turn.turn === 2).user, '')
+
+  const formatted = formatSessionEvidence(evidence.turns, { maxChars: 16000 })
+  assert.equal(formatted.truncated, false)
+  assert.deepEqual(formatted.turns, [1, 2, 3])
+  assert.match(formatted.text, /补充要求：保留原始数字/)
+  assert.match(formatted.text, /第三轮纠正/)
+  assert.match(formatted.text, /第三轮最终答复/)
+  assert.match(formatted.text, /工具：write → office_render → write/)
+  assert.match(formatted.text, /【第 3 轮】/)
+  assert.doesNotMatch(formatted.text, /background job/)
+
+  const excerpt = buildSkillExcerpt({ events, scope: 'turns', turns: '1-3' })
+  assert.deepEqual(excerpt.usedTurns, [1, 2, 3])
+  assert.equal(excerpt.evidenceTruncated, false)
+  assert.match(excerpt.evidenceText, /补充要求：保留原始数字/)
+  assert.match(excerpt.evidenceText, /第三轮最终答复/)
+  assert.match(excerpt.evidenceText, /【第 1 轮】/)
+
+  const compressed = formatSessionEvidence(evidence.turns, { maxChars: 300 })
+  assert.equal(compressed.truncated, true)
+  assert.deepEqual(compressed.turns, [1, 2, 3])
+  assert.match(compressed.text, /【第 1 轮】/)
+  assert.match(compressed.text, /【第 3 轮】/)
+})
+
+test('candidate scan retries invalid JSON, validates turns and separates skill candidates', async () => {
+  const events = [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { content: '把报告中的公式改成 Unicode 并导出 Word' } },
+    { seq: 3, type: 'tool/call', data: { turn: 1, name: 'write', arguments: '{}' } },
+    { seq: 4, type: 'assistant/message', data: { turn: 1, message: { content: '已改好公式并导出 Word。' } } },
+    { seq: 5, type: 'turn/start', data: { turn: 2 } },
+    { seq: 6, type: 'user/message', data: { content: '不要保留 LaTeX 源码，按上次的公式排版方式处理' } },
+    { seq: 7, type: 'assistant/message', data: { turn: 2, message: { content: '已统一为 Unicode 公式，并重新导出。' } } },
+  ]
+  const evidence = listSessionEvidence(events)
+  const prompts = []
+  const llm = {
+    stream(options) {
+      prompts.push(options.messages[0].content[0].text)
+      return (async function* () {
+        if (prompts.length === 1) {
+          yield { type: 'text-delta', text: '{"candidates": [broken' }
+          yield { type: 'usage', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } }
+        } else {
+          yield {
+            type: 'text-delta',
+            text: JSON.stringify({
+              skills: [
+                {
+                  title: 'Word 公式乱码修复', summary: '把公式整理为 Unicode 并导出可读文档',
+                  trigger: 'Word 公式显示为源码时', kind: 'skill', usedTurns: [1, 2, 99],
+                  evidence: '用户要求改公式，后续确认不要 LaTeX 源码', confidence: 1.4,
+                },
+                { title: 'Word 公式乱码修复', summary: '重复候选', kind: 'skill', usedTurns: [1] },
+                { title: '缺少轮次', summary: '不应保留', kind: 'skill', usedTurns: [99] },
+                { title: '只有一次性结果', summary: '一次性答题结果', kind: 'note', usedTurns: [1], evidence: '一次性输出' },
+                { title: '忽略项', summary: '无关', kind: 'discard', usedTurns: [] },
+                { title: '轮次区间写法', summary: '支持区间写法', kind: 'skill', usedTurns: ['1-2'], evidence: '用户确认', confidence: 0.7 },
+              ],
+              others: [
+                { title: '纯知识摘要', summary: '知识', kind: 'note', usedTurns: [2] },
+              ],
+            }),
+          }
+          yield { type: 'usage', usage: { inputTokens: 300, outputTokens: 80, totalTokens: 380 } }
+        }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const result = await scanSkillCandidates({
+    llm, model: { provider: 'test', model: 'stub' }, sessionTitle: '公式整理', evidence,
+  })
+  assert.equal(prompts.length, 2)
+  assert.match(prompts[0], /【第 1 轮】/)
+  assert.match(prompts[0], /【第 2 轮】/)
+  assert.match(prompts[0], /不要保留 LaTeX 源码/)
+  assert.match(prompts[0], /工具：write/)
+  assert.match(prompts[0], /下面的证据覆盖全部 2 个已完成轮次/)
+  assert.match(prompts[1], /重要修正/)
+  assert.equal(result.usage.totalTokens, 500)
+  assert.equal(result.model, 'test/stub')
+  assert.equal(result.evidenceTruncated, false)
+
+  const skills = result.candidates.filter((candidate) => candidate.kind === 'skill')
+  const others = result.candidates.filter((candidate) => candidate.kind !== 'skill')
+  assert.deepEqual(skills.map((candidate) => candidate.title), ['Word 公式乱码修复', '轮次区间写法'])
+  assert.deepEqual(skills[0].usedTurns, [1, 2])
+  assert.equal(skills[0].confidence, 1)
+  assert.deepEqual(skills[1].usedTurns, [1, 2])
+  assert.deepEqual(others.map((candidate) => [candidate.kind, candidate.title]), [
+    ['note', '只有一次性结果'], ['discard', '忽略项'], ['note', '纯知识摘要'],
+  ])
+  assert.deepEqual(result.candidates.map((candidate) => candidate.id), ['cand-1', 'cand-2', 'cand-3', 'cand-4', 'cand-5'])
+})
+
+test('candidate scan caps candidate counts and returns nothing without evidence or model', async () => {
+  const events = [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { content: '整理一份季度复盘报告' } },
+    { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: '已整理季度复盘报告。' } } },
+  ]
+  const evidence = listSessionEvidence(events)
+  const model = { provider: 'test', model: 'stub' }
+  const skills = Array.from({ length: 7 }, (_, index) => ({
+    title: `能力${index + 1}`, summary: '可迁移能力', kind: 'skill', usedTurns: [1], evidence: '用户确认',
+  }))
+  const others = Array.from({ length: 4 }, (_, index) => ({
+    title: `其他${index + 1}`, summary: '一次性内容', kind: index % 2 ? 'discard' : 'note', usedTurns: [1],
+  }))
+  const llm = {
+    stream() {
+      return (async function* () {
+        yield { type: 'text-delta', text: JSON.stringify({ candidates: [...skills, ...others] }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const result = await scanSkillCandidates({ llm, model, evidence })
+  assert.equal(result.candidates.filter((candidate) => candidate.kind === 'skill').length, 5)
+  assert.equal(result.candidates.filter((candidate) => candidate.kind !== 'skill').length, 3)
+  assert.equal(result.candidates.length, 8)
+
+  assert.equal(await scanSkillCandidates({ llm: null, model: null, evidence }), undefined)
+  const empty = await scanSkillCandidates({ llm, model, evidence: listSessionEvidence([]) })
+  assert.deepEqual(empty.candidates, [])
+  assert.equal(empty.usage.totalTokens, 0)
+  assert.equal(empty.evidenceChars, 0)
 })
 
 test('skill scoping selects relevant turns or requested turns', () => {
@@ -319,6 +485,48 @@ test('Skill prompt carries focus, constraints, strictness and scoped turns', asy
   assert.match(prompt, /keySkills/)
   assert.match(prompt, /范围约束/)
   assert.match(prompt, /局部修复或支线/)
+})
+
+test('Skill prompt includes whole-session evidence and later user corrections', async () => {
+  const events = [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { content: '先按旧模板生成报告' } },
+    { seq: 3, type: 'tool/call', data: { turn: 1, name: 'write', arguments: '{"path":"C:\\\\work\\\\old.docx"}' } },
+    { seq: 4, type: 'assistant/message', data: { turn: 1, message: { content: '已按旧模板生成报告。' } } },
+    { seq: 5, type: 'turn/start', data: { turn: 2 } },
+    { seq: 6, type: 'user/message', data: { content: '不要用旧模板，改为先核验数据再导出' } },
+    { seq: 7, type: 'tool/call', data: { turn: 2, name: 'read', arguments: '{}' } },
+    { seq: 8, type: 'tool/call', data: { turn: 2, name: 'document_render', arguments: '{}' } },
+    { seq: 9, type: 'assistant/message', data: { turn: 2, message: { content: '已改为先核验数据，再导出最终报告。' } } },
+  ]
+  const excerpt = buildSkillExcerpt({ events, scope: 'turns', turns: '1-2' })
+  let captured
+  const llm = {
+    stream(options) {
+      captured = options
+      return (async function* () {
+        const payload = {
+          title: '报告数据核验与导出', summary: '先核验数据再导出可交付报告', category: 'workflow',
+          tags: ['报告', '核验'], whenToUse: '生成正式报告时',
+          keySkills: ['数据核验', '报告导出', '版本检查'],
+          content: '# 报告数据核验与导出\n\n## 适用场景\n生成正式报告时。\n\n## 步骤\n1. 核验数据。\n2. 导出报告。\n\n## 验证\n核对最终版本。',
+        }
+        yield { type: 'text-delta', text: JSON.stringify(payload) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  await generateArtifact({ kind: 'skill', excerpt, llm, model: { provider: 'test', model: 'stub' } })
+  const prompt = captured.messages[0].content[0].text
+  assert.match(prompt, /按轮次列出全部所选证据/)
+  assert.match(prompt, /【第 1 轮】/)
+  assert.match(prompt, /【第 2 轮】/)
+  assert.match(prompt, /不要用旧模板/)
+  assert.match(prompt, /工具：write/)
+  assert.match(prompt, /工具：read → document_render/)
+  assert.match(prompt, /多轮证据/)
+  assert.match(prompt, /不要只依据最后一轮/)
+  assert.doesNotMatch(prompt, /最近对话：/)
 })
 
 test('model output is retried on invalid JSON and weak names are refined', async () => {
@@ -635,6 +843,12 @@ test('scope outline and preview expose exact turns and flag ignored constraints'
     assert.deepEqual(manual.usedTurns, [2])
     assert.equal(manual.totalTurns, 3)
 
+    const manualWithFocus = await service.previewSkillScope({
+      sessionId: 'session-scope', sourceScope: 'turns', turns: '2', focus: 'Word 公式改成 Unicode',
+    })
+    assert.deepEqual(manualWithFocus.usedTurns, [2])
+    assert.equal(manualWithFocus.warnings.length, 0)
+
     await assert.rejects(
       () => service.generate({ sessionId: 'session-scope', kind: 'skill', sourceScope: 'related' }),
       (error) => error.code === 'SCOPE_REQUIRES_FOCUS' && error.status === 400,
@@ -647,6 +861,113 @@ test('scope outline and preview expose exact turns and flag ignored constraints'
       () => service.previewSkillScope({ sessionId: 'session-scope', sourceScope: 'turns', turns: '9' }),
       (error) => error.code === 'NO_MATCHING_TURNS',
     )
+    assert.equal(store.snapshot().items.length, 0)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('service scans candidates without writing artifacts, caches by content and honors force', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'achievement-scan-test-'))
+  try {
+    const store = await new LibraryStore(root).init()
+    const events = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: '把报告公式改成 Unicode 并导出 Word' } },
+      { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: '已统一公式并导出 Word。' } } },
+    ]
+    const live = {
+      header: { cwd: 'C:\\work' },
+      snapshotEvents: () => events,
+      requestHeader: () => ({ config: { provider: 'test', model: 'stub' } }),
+    }
+    const calls = []
+    const llm = {
+      stream(options) {
+        calls.push(options)
+        return (async function* () {
+          const payload = {
+            candidates: [
+              {
+                title: '报告公式规范化', summary: '把公式整理为可读 Unicode 并导出 Word',
+                trigger: '报告公式显示异常时', kind: 'skill', usedTurns: [1],
+                evidence: '用户明确要求改为 Unicode',
+              },
+              { title: '一次性交付记录', summary: '记录本次文档输出', kind: 'note', usedTurns: [1], evidence: '一次性产物' },
+            ],
+          }
+          yield { type: 'text-delta', text: JSON.stringify(payload) }
+          yield { type: 'usage', usage: { inputTokens: 120, outputTokens: 40, totalTokens: 160 } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    }
+    const ctx = {
+      get(name) {
+        if (name === 'sessions') return { get: (id) => (id === 'session-scan' ? live : undefined) }
+        if (name === 'llm') return llm
+        return undefined
+      },
+    }
+    const service = new LibraryService({ ctx, store, ready: Promise.resolve(store) })
+    const first = await service.scanCandidates('session-scan')
+    assert.equal(first.cached, false)
+    assert.equal(first.totalTurns, 1)
+    assert.equal(first.completedTurns, 1)
+    assert.deepEqual(first.scannedTurns, [1])
+    assert.deepEqual(first.candidates.map((candidate) => candidate.kind), ['skill', 'note'])
+    assert.equal(first.usage.totalTokens, 160)
+    assert.equal(first.model, 'test/stub')
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].messages[0].content[0].text, /【第 1 轮】/)
+    assert.equal(store.snapshot().items.length, 0)
+
+    const cached = await service.scanCandidates('session-scan')
+    assert.equal(cached.cached, true)
+    assert.equal(cached.usage.totalTokens, 160)
+    assert.equal(calls.length, 1)
+
+    const forced = await service.scanCandidates('session-scan', { force: true })
+    assert.equal(forced.cached, false)
+    assert.equal(forced.usage.totalTokens, 160)
+    assert.equal(calls.length, 2)
+
+    events.push(
+      { seq: 4, type: 'turn/start', data: { turn: 2 } },
+      { seq: 5, type: 'user/message', data: { content: '再补一版 PDF' } },
+      { seq: 6, type: 'assistant/message', data: { turn: 2, message: { content: '已导出 PDF。' } } },
+    )
+    const updated = await service.scanCandidates('session-scan')
+    assert.equal(updated.cached, false)
+    assert.equal(updated.totalTurns, 2)
+    assert.deepEqual(updated.scannedTurns, [1, 2])
+    assert.equal(calls.length, 3)
+    assert.equal(store.snapshot().items.length, 0)
+
+    const noModelCtx = {
+      get(name) {
+        if (name === 'sessions') return { get: (id) => (id === 'session-scan' ? live : undefined) }
+        return undefined
+      },
+    }
+    const noModelService = new LibraryService({ ctx: noModelCtx, store, ready: Promise.resolve(store) })
+    await assert.rejects(
+      () => noModelService.scanCandidates('session-scan'),
+      (error) => error.code === 'NO_MODEL' && error.status === 409,
+    )
+
+    const emptyLive = { header: {}, snapshotEvents: () => [], requestHeader: () => ({}) }
+    const emptyCtx = {
+      get(name) {
+        if (name === 'sessions') return { get: () => emptyLive }
+        return undefined
+      },
+    }
+    const emptyService = new LibraryService({ ctx: emptyCtx, store, ready: Promise.resolve(store) })
+    const empty = await emptyService.scanCandidates('session-empty')
+    assert.deepEqual(empty.candidates, [])
+    assert.equal(empty.usage.totalTokens, 0)
+    assert.ok(empty.warnings.some((warning) => /还没有已完成的最终答复/.test(warning)))
     assert.equal(store.snapshot().items.length, 0)
   } finally {
     await rm(root, { recursive: true, force: true })
@@ -791,6 +1112,32 @@ test('library route forwards outline and scope preview requests', async () => {
   })
   assert.deepEqual(await outlineResponse.json(), { total: 2, turns: [{ turn: 1, user: '任务', final: '结果' }] })
   assert.deepEqual(await previewResponse.json(), { usedTurns: [2], totalTurns: 3 })
+})
+
+test('library route forwards candidate scan requests with force and abort signal', async () => {
+  const scans = []
+  const service = {
+    async scanCandidates(sessionId, options) {
+      scans.push({ sessionId, options })
+      return { sessionId, candidates: [], totalTurns: 2, completedTurns: 2 }
+    },
+  }
+  const route = createLibraryRoute(service)
+  const send = (body) => route.fetch(new Request('http://127.0.0.1/api/achievement.library', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }))
+  const first = await send({ action: 'scanCandidates', sessionId: 'session-test' })
+  const forced = await send({ action: 'scanCandidates', sessionId: 'session-test', force: true })
+  assert.equal(first.status, 200)
+  assert.equal(forced.status, 200)
+  assert.deepEqual(scans.map((entry) => entry.sessionId), ['session-test', 'session-test'])
+  assert.equal(scans[0].options.force, false)
+  assert.equal(scans[1].options.force, true)
+  assert.ok(scans[0].options.signal instanceof AbortSignal)
+  assert.ok(scans[1].options.signal instanceof AbortSignal)
+  assert.deepEqual(await first.json(), { sessionId: 'session-test', candidates: [], totalTurns: 2, completedTurns: 2 })
 })
 
 test('smart rename reopens the source session model for older local drafts', async () => {

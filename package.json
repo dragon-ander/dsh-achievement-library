@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-achievement-library",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "private": false,
   "type": "module",
-  "description": "DSH 成果库：自动分类、会话成果沉淀、Skill 选择与轻量按需检索。",
+  "description": "DSH 成果库：先扫描整场会话发现 Skill 候选，再按选定任务深度提炼；支持自动分类、会话成果沉淀、Skill 选择与轻量按需检索。",
   "license": "MIT",
   "author": "dragon-ander",
   "keywords": [

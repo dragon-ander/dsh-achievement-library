@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useState, useEffect, useMemo } = React
+    const { useState, useEffect, useMemo, useRef } = React
 
     const CSS = `
 .al-toolbar-group{display:inline-flex;align-items:center;gap:18px;margin-left:10px}
@@ -119,6 +119,24 @@ window.__ModuleLoader__.load({
 .al-spinner{width:22px;height:22px;border-radius:50%;border:2px solid var(--dsw-alias-border-l2);border-top-color:var(--dsw-alias-brand-primary);animation:al-spin .9s linear infinite;flex:none}
 @keyframes al-spin{to{transform:rotate(360deg)}}
 .al-generating{display:flex;gap:14px;align-items:flex-start;padding:6px 2px}
+.al-scan-stats{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.al-scan-stat{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);font-size:10.5px;line-height:1.7}
+.al-candidate-list{display:flex;flex-direction:column;gap:10px;margin:10px 0 4px}
+.al-candidate{display:flex;flex-direction:column;gap:6px;padding:12px 13px;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-base)}
+.al-scan-note{font-size:11px;line-height:1.6;color:var(--dsw-alias-label-secondary);margin:0 0 8px}
+.al-candidate-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.al-candidate-heading{display:flex;flex-direction:column;gap:3px;min-width:0}
+.al-candidate-title{font-size:13.5px;font-weight:650;line-height:1.45;margin:0;overflow-wrap:anywhere}
+.al-candidate-summary{font-size:12.5px;line-height:1.65;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+.al-candidate-row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.al-candidate-text{font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.al-candidate-text b{color:var(--dsw-alias-label-primary);font-weight:600}
+.al-candidate-evidence{padding:7px 9px;border-left:2px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);border-radius:0 8px 8px 0}
+.al-candidate-others{margin-top:12px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}
+.al-candidate-others > summary{cursor:pointer;font-size:11.5px;font-weight:600;line-height:1.6;color:var(--dsw-alias-label-secondary)}
+.al-candidate-others-list{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.al-candidate-other{display:flex;flex-direction:column;gap:3px;padding:8px 9px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-base)}
+.al-candidate-other-title{font-size:12px;font-weight:600;line-height:1.5;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
 .al-divider{height:1px;background:var(--dsw-alias-border-l1);margin:14px 0}
 @media (max-width:640px){
   .al-page-inner{padding:16px}
@@ -191,7 +209,7 @@ window.__ModuleLoader__.load({
       if (!response.ok) throw apiError(data, `读取成果库失败（${response.status}）。`)
       return data
     }
-    async function apiPost(body) {
+    async function apiPost(body, options = {}) {
       let response
       try {
         response = await fetch(apiUrl(), {
@@ -199,8 +217,10 @@ window.__ModuleLoader__.load({
           headers: { 'content-type': 'application/json', accept: 'application/json' },
           cache: 'no-store',
           body: JSON.stringify(body),
+          ...(options.signal ? { signal: options.signal } : {}),
         })
-      } catch {
+      } catch (error) {
+        if (error?.name === 'AbortError') throw error
         throw new Error('无法连接本机成果库服务，请确认插件已加载并刷新页面。')
       }
       const data = await response.json().catch(() => null)
@@ -235,11 +255,36 @@ window.__ModuleLoader__.load({
       updateUi({ modal: { type: 'skills', sessionId }, errorMessage: null })
       refreshLibrary()
     }
-    function openSkillOptions(sessionId) {
+    function openSkillCandidates(sessionId) {
       updateUi({
-        modal: { type: 'skill-options', sessionId },
+        modal: { type: 'skill-candidates', sessionId },
         errorMessage: null,
-        skillDraft: { focus: '', constraints: '', sourceScope: 'latest', turns: '', strict: true },
+      })
+    }
+    function openSkillOptions(sessionId, draft, modalExtra) {
+      updateUi({
+        modal: { type: 'skill-options', sessionId, ...(modalExtra || {}) },
+        errorMessage: null,
+        skillDraft: draft
+          ? { ...draft }
+          : { focus: '', constraints: '', sourceScope: 'latest', turns: '', strict: true },
+      })
+    }
+    function openCandidateSkill(sessionId, candidate) {
+      const title = String(candidate?.title || '').trim()
+      const summary = String(candidate?.summary || '').trim()
+      const focus = (summary ? `${title}：${summary}` : title).slice(0, 400)
+      openSkillOptions(sessionId, {
+        focus,
+        constraints: '',
+        sourceScope: 'turns',
+        turns: formatTurnRanges(candidate?.usedTurns || [], '-', ','),
+        strict: true,
+      }, {
+        fromCandidates: true,
+        candidateTitle: title,
+        candidateEvidence: String(candidate?.evidence || ''),
+        candidateTrigger: String(candidate?.trigger || ''),
       })
     }
     function openItem(itemId) {
@@ -262,7 +307,7 @@ window.__ModuleLoader__.load({
       updateUi({ useModelForText: Boolean(checked) })
     }
 
-    async function generateFromSession(sessionId, kind, useModel, options) {
+    async function generateFromSession(sessionId, kind, useModel, options, modalExtra) {
       const payload = { action: 'generate', sessionId, kind, useModel: Boolean(useModel) }
       if (kind === 'skill' && options) {
         Object.assign(payload, {
@@ -290,7 +335,7 @@ window.__ModuleLoader__.load({
         })
       } catch (error) {
         const modal = kind === 'skill' && options
-          ? { type: 'skill-options', sessionId }
+          ? { type: 'skill-options', sessionId, ...(modalExtra || {}) }
           : { type: 'menu', sessionId }
         updateUi({ busy: null, modal, errorMessage: error?.message || '整理成果失败。' })
       }
@@ -867,11 +912,11 @@ window.__ModuleLoader__.load({
         stats ? h('div', { className: 'al-muted', style: { marginBottom: '4px' } }, `当前成果库：${stats.total} 条成果，其中 ${stats.verified} 条已验证。`) : null,
         h('button', {
           type: 'button', className: 'al-action-card',
-          onClick: () => openSkillOptions(modal.sessionId),
+          onClick: () => openSkillCandidates(modal.sessionId),
           disabled: Boolean(current.busy),
         },
-        h('span', { className: 'al-action-title' }, h(Glyph, { name: 'bolt', size: 15 }), '制成 Skill'),
-        h('span', { className: 'al-action-desc' }, '先查看会话目录与取材预览，选定要提炼的轮次，再生成带「核心作用」与「关键技能」的 Skill 草稿。受控模型输出上限 1800 tokens，可自动降级为本地抽取。'),
+        h('span', { className: 'al-action-title' }, h(Glyph, { name: 'bolt', size: 15 }), '制成 Skill（先扫描候选）'),
+        h('span', { className: 'al-action-desc' }, '先扫描整场会话，列出值得进一步提炼的 Skill 候选与依据；你选定一个后，再自动预填取材轮次、核对预览并深度提炼。扫描只生成候选清单，不会写入成果库。'),
         ),
         h('button', {
           type: 'button', className: 'al-action-card',
@@ -896,9 +941,204 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'al-btn', onClick: closeModal }, '关闭')))
     }
 
+    function candidateConfidenceLabel(candidate) {
+      return typeof candidate?.confidence === 'number'
+        ? `置信度 ${Math.round(Math.max(0, Math.min(1, candidate.confidence)) * 100)}%`
+        : ''
+    }
+
+    function SkillCandidatesModal({ modal }) {
+      const current = useStore()
+      const [scan, setScan] = useState({ status: 'loading', data: null, error: '', refreshing: true })
+      const activeRef = useRef(null)
+
+      const startScan = (force) => {
+        const sessionId = modal.sessionId
+        const existing = activeRef.current
+        if (existing) {
+          clearTimeout(existing.abortTimer)
+          if (existing.sessionId === sessionId && !existing.controller.signal.aborted && !force) return existing
+          existing.controller.abort()
+        }
+        const controller = new AbortController()
+        const entry = { controller, sessionId, abortTimer: null }
+        activeRef.current = entry
+        setScan((previous) => ({
+          status: previous.data ? 'ready' : 'loading',
+          data: previous.data,
+          error: '',
+          refreshing: true,
+        }))
+        apiPost({ action: 'scanCandidates', sessionId, force: Boolean(force) }, { signal: controller.signal })
+          .then((data) => {
+            if (activeRef.current === entry) activeRef.current = null
+            if (controller.signal.aborted) return
+            setScan({ status: 'ready', data, error: '', refreshing: false })
+          })
+          .catch((error) => {
+            if (activeRef.current === entry) activeRef.current = null
+            if (controller.signal.aborted || error?.name === 'AbortError') return
+            setScan((previous) => ({
+              status: previous.data ? 'ready' : 'error',
+              data: previous.data,
+              error: error?.message || '扫描整场会话失败。',
+              refreshing: false,
+            }))
+          })
+        return entry
+      }
+
+      useEffect(() => {
+        setScan({ status: 'loading', data: null, error: '', refreshing: true })
+        const entry = startScan(false)
+        return () => {
+          const active = activeRef.current
+          if (active && active.controller === entry.controller) {
+            // Defer cancellation so a quick remount (for example React StrictMode) can reuse the request.
+            active.abortTimer = setTimeout(() => { active.controller.abort() }, 0)
+          }
+        }
+      }, [modal.sessionId])
+
+      const data = scan.data
+      const candidates = Array.isArray(data?.candidates) ? data.candidates : []
+      const skillCandidates = candidates.filter((candidate) => candidate.kind === 'skill')
+      const otherCandidates = candidates.filter((candidate) => candidate.kind !== 'skill')
+      const usage = data?.usage || {}
+      const scannedCount = Array.isArray(data?.scannedTurns) ? data.scannedTurns.length : 0
+      const totalTurns = Number.isFinite(data?.totalTurns) ? data.totalTurns : 0
+      const loading = !data && scan.refreshing
+
+      const stats = data ? h('div', { className: 'al-scan-stats' },
+        h('span', { className: 'al-scan-stat' }, `扫描覆盖：${scannedCount} 轮有完整答复 / 会话共 ${totalTurns} 轮`),
+        data.model ? h('span', { className: 'al-scan-stat' }, `模型：${data.model}`) : null,
+        h('span', { className: 'al-scan-stat' }, `扫描用量：${Number(usage.totalTokens) || 0} tokens`),
+        data.cached ? h('span', { className: 'al-scan-stat' }, '本次复用扫描缓存') : null) : null
+
+      const usageNote = data
+        ? (data.cached
+          ? '候选结果来自本会话的扫描缓存，本次没有重复调用模型；会话新增内容后缓存会自动失效。'
+          : `本次扫描单独消耗 ${Number(usage.totalTokens) || 0} tokens（输入 ${Number(usage.inputTokens) || 0} / 输出 ${Number(usage.outputTokens) || 0}），不计入之后生成的成果用量。`)
+        : ''
+
+      const warnings = data?.warnings?.length
+        ? h('div', null, ...data.warnings.map((warning, index) => h('div', {
+          className: 'al-banner al-banner-warn', key: `scan-warning-${index}`,
+        }, warning)))
+        : null
+
+      const errorBlock = scan.error
+        ? h('div', { className: 'al-banner al-banner-error' }, `扫描失败：${scan.error}`)
+        : null
+
+      const refreshingBlock = scan.refreshing && data
+        ? h('div', { className: 'al-banner' }, '正在重新扫描整场会话…会再次调用模型，请稍候。')
+        : null
+
+      const loadingBlock = loading
+        ? h('div', { className: 'al-panel', style: { marginBottom: 0 } },
+          h('div', { className: 'al-generating' },
+            h('div', { className: 'al-spinner' }),
+            h('div', null,
+              h('div', { style: { fontSize: '13px', fontWeight: 620 } }, '正在扫描整场会话…'),
+              h('div', { className: 'al-muted', style: { marginTop: '4px' } }, '会查看所有已完成轮次的用户消息、最终答复与可见工具顺序，再按任务归纳 Skill 候选。扫描期间不会写入任何成果；关闭弹窗会取消本次扫描。'))))
+        : null
+
+      const errorEmpty = !data && scan.status === 'error'
+        ? h('div', { className: 'al-empty' }, '扫描没有完成。可以点击下方“重试”，或直接手动选择轮次。')
+        : null
+
+      const skillBlock = data
+        ? (skillCandidates.length
+          ? h('div', { className: 'al-candidate-list' },
+            ...skillCandidates.map((candidate) => {
+              const turnText = formatTurnRanges(candidate.usedTurns || [])
+              const confidence = candidateConfidenceLabel(candidate)
+              return h('div', { className: 'al-candidate', key: candidate.id || candidate.title },
+                h('div', { className: 'al-candidate-head' },
+                  h('div', { className: 'al-candidate-heading' },
+                    h('div', { className: 'al-candidate-row' },
+                      h(Badge, { tone: 'skill' }, 'Skill 候选'),
+                      turnText ? h('span', { className: 'al-muted' }, `第 ${turnText} 轮`) : null,
+                      confidence ? h('span', { className: 'al-muted' }, confidence) : null),
+                    h('div', { className: 'al-candidate-title' }, candidate.title)),
+                  h('button', {
+                    type: 'button', className: 'al-btn al-btn-primary', style: { flex: 'none' },
+                    onClick: () => openCandidateSkill(modal.sessionId, candidate),
+                    disabled: Boolean(current.busy) || scan.refreshing,
+                  }, h(Glyph, { name: 'bolt', size: 13 }), '提炼此 Skill')),
+                h('div', { className: 'al-candidate-summary' }, candidate.summary),
+                candidate.trigger ? h('div', { className: 'al-candidate-text' },
+                  h('b', null, '适用时机：'), candidate.trigger) : null,
+                candidate.evidence ? h('div', { className: 'al-candidate-text al-candidate-evidence' },
+                  h('b', null, '依据：'), candidate.evidence) : null,
+                turnText ? h('div', { className: 'al-candidate-text' },
+                  `涉及轮次：第 ${(candidate.usedTurns || []).join('、')} 轮。选定后会预填取材范围，下一步仍可核对和调整。`) : null)
+            }))
+          : h('div', { className: 'al-empty' }, '这次扫描没有发现值得进一步提炼的 Skill 候选。',
+            h('div', { className: 'al-muted', style: { marginTop: '6px' } }, '可以重新扫描，或手动选择轮次自行判断。')))
+        : null
+
+      const othersBlock = otherCandidates.length
+        ? h('details', { className: 'al-candidate-others' },
+          h('summary', null, `未建议做成 Skill 的条目（${otherCandidates.length}）`),
+          h('div', { className: 'al-candidate-others-list' },
+            ...otherCandidates.map((candidate) => {
+              const turnText = formatTurnRanges(candidate.usedTurns || [])
+              const isNote = candidate.kind === 'note'
+              return h('div', { className: 'al-candidate-other', key: candidate.id || candidate.title },
+                h('div', { className: 'al-candidate-row' },
+                  h(Badge, { tone: isNote ? null : 'deprecated' }, isNote ? '更适合文本成果' : '建议忽略'),
+                  turnText ? h('span', { className: 'al-muted' }, `第 ${turnText} 轮`) : null),
+                h('div', { className: 'al-candidate-other-title' }, candidate.title),
+                h('div', { className: 'al-candidate-text' }, candidate.summary),
+                candidate.evidence ? h('div', { className: 'al-candidate-text' }, `依据：${candidate.evidence}`) : null,
+                h('div', { className: 'al-candidate-text' }, '这类条目不提供直接的“提炼此 Skill”按钮；如需另行判断，可用下方“手动选择轮次”。'))
+            })))
+        : null
+
+      return h('div', { className: 'al-modal al-modal-mid al-modal-scrollable', role: 'dialog', 'aria-modal': true, 'aria-label': 'Skill 候选' },
+        h('div', { className: 'al-modal-body' },
+          h('div', { className: 'al-modal-head' },
+            h('div', null,
+              h('h2', { className: 'al-modal-title' }, '发现 Skill 候选'),
+              h('p', { className: 'al-modal-sub' }, '先扫描整场会话，按任务列出值得进一步提炼的 Skill 候选；选定后再深度提炼。')),
+            h('button', { type: 'button', className: 'al-iconbtn', title: '关闭', onClick: closeModal },
+              h(Glyph, { name: 'close', size: 16 }))),
+          current.errorMessage ? h('div', { className: 'al-banner al-banner-error' }, current.errorMessage) : null,
+          errorBlock,
+          refreshingBlock,
+          stats,
+          usageNote ? h('div', { className: 'al-scan-note' }, usageNote) : null,
+          h('div', { className: 'al-banner' },
+            '扫描只生成候选清单，不会写入或修改成果库；只有选定候选并生成后才会保存草稿。扫描和后续提炼沿用 DSH 当前/默认模型，目前没有独立的本地扫描模型设置。'),
+          warnings,
+          loadingBlock,
+          errorEmpty,
+          skillBlock,
+          othersBlock),
+        h('div', { className: 'al-modal-actions' },
+          h('div', { className: 'al-modal-action-info' },
+            h('div', { className: 'al-scope-note' }, '选定候选后仍会先展示取材预览；生成结果需你检查并标记已验证，才会进入新会话的可检索清单。')),
+          h('div', { className: 'al-row' },
+            h('button', {
+              type: 'button', className: 'al-btn',
+              onClick: () => startScan(Boolean(data)),
+              disabled: scan.refreshing || Boolean(current.busy),
+              title: '重新扫描会再次调用模型并消耗 token；会话新增轮次后缓存会自动失效',
+            }, scan.refreshing ? '扫描中…' : (data ? '重新扫描' : '重试')),
+            h('button', {
+              type: 'button', className: 'al-btn',
+              onClick: () => openSkillOptions(modal.sessionId),
+              disabled: Boolean(current.busy),
+            }, '手动选择轮次'),
+            h('button', { type: 'button', className: 'al-btn al-btn-ghost', onClick: closeModal }, '关闭'))))
+    }
+
     function SkillOptionsModal({ modal }) {
       const current = useStore()
       const draft = current.skillDraft || { focus: '', constraints: '', sourceScope: 'latest', turns: '', strict: true }
+      const fromCandidates = modal.fromCandidates === true
       const [outline, setOutline] = useState(null)
       const [outlineError, setOutlineError] = useState('')
       const [showOutline, setShowOutline] = useState(false)
@@ -989,11 +1229,17 @@ window.__ModuleLoader__.load({
       const submit = () => {
         if (previewLoading || previewError || !preview || preview.hasUsableContent === false) return
         if (preview.warnings?.length && !warningAcknowledged) return
-        generateFromSession(modal.sessionId, 'skill', false, { ...draft, sourceScope: scopeValue })
+        generateFromSession(modal.sessionId, 'skill', false, { ...draft, sourceScope: scopeValue }, fromCandidates ? {
+          fromCandidates: true,
+          candidateTitle: modal.candidateTitle,
+          candidateEvidence: modal.candidateEvidence,
+          candidateTrigger: modal.candidateTrigger,
+        } : undefined)
       }
       const back = () => {
         if (current.busy) return
-        updateUi({ modal: { type: 'menu', sessionId: modal.sessionId }, errorMessage: null })
+        if (fromCandidates) openSkillCandidates(modal.sessionId)
+        else updateUi({ modal: { type: 'menu', sessionId: modal.sessionId }, errorMessage: null })
       }
       const scopeHint = scopeValue === 'turns'
         ? '只使用手动选中的轮次中已完成的最终答复。'
@@ -1067,10 +1313,17 @@ window.__ModuleLoader__.load({
         h('div', { className: 'al-modal-body' },
         h('div', { className: 'al-modal-head' },
           h('div', null,
-            h('h2', { className: 'al-modal-title' }, '制成 Skill'),
-            h('p', { className: 'al-modal-sub' }, '先确认取材轮次，再生成 Skill 草稿。取材预览会显示实际使用的轮次和内容摘要，避免把会话中的支线任务当成本场成果。')),
+            h('h2', { className: 'al-modal-title' }, fromCandidates ? '深度提炼 Skill' : '制成 Skill'),
+            h('p', { className: 'al-modal-sub' }, fromCandidates
+              ? '已按所选候选预填主题与取材轮次；请核对取材预览和候选依据，仍可调整后再生成。'
+              : '先确认取材轮次，再生成 Skill 草稿。取材预览会显示实际使用的轮次和内容摘要，避免把会话中的支线任务当成本场成果。')),
           h('button', { type: 'button', className: 'al-iconbtn', title: '关闭', onClick: closeModal }, h(Glyph, { name: 'close', size: 16 }))),
         current.errorMessage ? h('div', { className: 'al-banner al-banner-error' }, current.errorMessage) : null,
+        fromCandidates ? h('div', { className: 'al-banner' },
+          h('div', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, `候选：${modal.candidateTitle || '（未命名候选）'}`),
+          modal.candidateEvidence ? h('div', { style: { marginTop: '4px' } }, `候选依据：${modal.candidateEvidence}`) : null,
+          modal.candidateTrigger ? h('div', { style: { marginTop: '4px' } }, `建议触发时机：${modal.candidateTrigger}`) : null,
+          h('div', { className: 'al-muted', style: { marginTop: '4px' } }, '已把候选涉及的轮次和主题预填到下方（取材方式为“手动选择轮次”）；你可以继续修改。')) : null,
         h('label', { className: 'al-field' },
           h('span', null, '想提炼什么（主题）'),
           h('textarea', {
@@ -1217,6 +1470,7 @@ window.__ModuleLoader__.load({
       if (!modal) return null
       let content
       if (modal.type === 'menu') content = h(MenuModal, { modal })
+      else if (modal.type === 'skill-candidates') content = h(SkillCandidatesModal, { modal })
       else if (modal.type === 'skill-options') content = h(SkillOptionsModal, { modal })
       else if (modal.type === 'skills') content = h(SkillPickerModal, { modal })
       else if (modal.type === 'item') content = h(ItemDetailModal, { modal })
