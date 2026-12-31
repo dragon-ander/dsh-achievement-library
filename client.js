@@ -823,7 +823,7 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'al-btn', onClick: () => { setFeedback(''); setEditing(true) }, disabled: pending }, '编辑'),
           h('button', {
             type: 'button', className: 'al-btn', onClick: smartOptimize, disabled: pending || optimizing,
-            title: '使用一次受控模型调用，根据成果正文重写标题、核心作用与关键技能（输出上限 260 tokens）',
+            title: '使用一次受控模型调用，根据成果正文重写标题、核心作用与关键技能（输出上限 1536 tokens）',
           }, optimizing ? '优化中…' : '智能优化'),
           item.status === 'verified'
             ? h('button', { type: 'button', className: 'al-btn', onClick: () => setStatus('draft'), disabled: pending }, '退回草稿')
@@ -924,14 +924,14 @@ window.__ModuleLoader__.load({
           disabled: Boolean(current.busy),
         },
         h('span', { className: 'al-action-title' }, h(Glyph, { name: 'book', size: 15 }), '文本描述成果'),
-        h('span', { className: 'al-action-desc' }, '默认使用受控模型生成名称、核心作用、关键技能并自动分类（输出上限约 500 tokens）；取消下方选项可改用本地抽取（0 模型 token）。'),
+        h('span', { className: 'al-action-desc' }, '默认使用受控模型生成名称、核心作用、关键技能并自动分类（输出上限 3072 tokens，截断、空响应或格式异常时最多重试一次）；取消下方选项可改用本地抽取（0 模型 token）。'),
         ),
         h('label', { className: 'al-check' },
           h('input', {
             type: 'checkbox', checked: current.useModelForText,
             onChange: (event) => toggleModelForText(event.target.checked),
           }),
-          '用模型精炼文本成果（推荐；输出上限约 500 tokens，格式异常或核心信息过弱时可能追加受控调用）'),
+          '用模型精炼文本成果（推荐；输出上限 3072 tokens，截断、空响应或格式异常时最多重试一次，核心信息过弱时可能追加受控调用）'),
         h('button', {
           type: 'button', className: 'al-action-card', onClick: openLibraryPage,
         },
@@ -1111,7 +1111,7 @@ window.__ModuleLoader__.load({
           stats,
           usageNote ? h('div', { className: 'al-scan-note' }, usageNote) : null,
           h('div', { className: 'al-banner' },
-            '扫描只生成候选清单，不会写入或修改成果库；只有选定候选并生成后才会保存草稿。扫描和后续提炼沿用 DSH 当前/默认模型，目前没有独立的本地扫描模型设置。'),
+            '扫描只生成候选清单，不会写入或修改成果库；只有选定候选并生成后才会保存草稿。扫描在支持的模型上使用较低推理强度，与后续提炼一样沿用 DSH 当前/默认模型，目前没有独立的本地扫描模型设置。'),
           warnings,
           loadingBlock,
           errorEmpty,
@@ -1368,7 +1368,7 @@ window.__ModuleLoader__.load({
           }),
           '严格依据所选来源内容（会话未提及的步骤、依赖或事实不要自行补全，可标注“待确认”）'),
         h('div', { className: 'al-banner', style: { marginTop: '12px' } },
-          '将调用受控模型生成 Skill 正文、核心作用与关键技能（输出上限 1800 tokens，格式异常时最多重试一次；信息过弱时再优化一次）；取材匹配和预览在本地完成，不额外调用模型。当前对话上下文不会增加消息。')),
+          '将调用受控模型生成 Skill 正文、核心作用与关键技能（输出上限 12288 tokens；截断、空响应或格式异常时最多重试一次并降低推理强度；信息过弱时再优化一次）；取材匹配和预览在本地完成，不额外调用模型。当前对话上下文不会增加消息。')),
         h('div', { className: 'al-modal-actions' },
           h('div', { className: 'al-modal-action-info', 'aria-live': 'polite' },
             preview?.warnings?.length ? h('label', { className: 'al-check' },
@@ -1452,9 +1452,9 @@ window.__ModuleLoader__.load({
           h('div', null,
             h('h2', { className: 'al-modal-title' }, isSkill ? '正在提炼 Skill 草稿…' : '正在整理文本成果…'),
             h('p', { className: 'al-modal-sub' }, isSkill
-              ? '正在按你填写的提炼要求与限制，参考选定的会话轮次整理 Skill；使用受控模型生成正文、核心作用与关键技能（输出上限 1800 tokens，格式异常时最多重试一次；信息过弱时再优化一次），不可用时降级为本地抽取。当前对话上下文不会增加消息。'
+              ? '正在按你填写的提炼要求与限制，参考选定的会话轮次整理 Skill；使用受控模型生成正文、核心作用与关键技能（输出上限 12288 tokens；截断、空响应或格式异常时最多重试一次并降低推理强度；信息过弱时再优化一次），不可用时降级为本地抽取。当前对话上下文不会增加消息。'
               : current.useModelForText
-                ? '将使用受控模型生成名称、核心作用、关键技能与分类（输出上限约 500 tokens，格式异常或信息过弱时可能追加调用）。当前对话上下文不会增加消息。'
+                ? '将使用受控模型生成名称、核心作用、关键技能与分类（输出上限 3072 tokens，截断、空响应或格式异常时最多重试一次，信息过弱时可能追加调用）。当前对话上下文不会增加消息。'
                 : '正在本地抽取当前会话成果，不调用模型、不消耗模型 token。当前对话上下文不会增加消息。'))))
     }
 

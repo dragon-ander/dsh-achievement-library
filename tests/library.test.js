@@ -14,7 +14,7 @@ import {
   parseTurnSpec,
 } from '../lib/session-content.js'
 import { scanSkillCandidates } from '../lib/candidates.js'
-import { generateArtifact, localNote, localSkill } from '../lib/generator.js'
+import { generateArtifact, localNote, localSkill, streamModel } from '../lib/generator.js'
 import { LibraryStore, MAX_SELECTED_SKILLS } from '../lib/store.js'
 import { LibraryService } from '../lib/service.js'
 import { createLibraryRoute } from '../lib/routes.js'
@@ -154,8 +154,10 @@ test('candidate scan retries invalid JSON, validates turns and separates skill c
   ]
   const evidence = listSessionEvidence(events)
   const prompts = []
+  const requests = []
   const llm = {
     stream(options) {
+      requests.push(options)
       prompts.push(options.messages[0].content[0].text)
       return (async function* () {
         if (prompts.length === 1) {
@@ -198,6 +200,10 @@ test('candidate scan retries invalid JSON, validates turns and separates skill c
   assert.match(prompts[0], /工具：write/)
   assert.match(prompts[0], /下面的证据覆盖全部 2 个已完成轮次/)
   assert.match(prompts[1], /重要修正/)
+  assert.equal(requests[0].reasoningEffort, 'low')
+  assert.equal(requests[0].maxTokens, 4096)
+  assert.equal(requests[1].reasoningEffort, 'off')
+  assert.equal(requests[1].maxTokens, 8192)
   assert.equal(result.usage.totalTokens, 500)
   assert.equal(result.model, 'test/stub')
   assert.equal(result.evidenceTruncated, false)
@@ -246,6 +252,69 @@ test('candidate scan caps candidate counts and returns nothing without evidence 
   assert.deepEqual(empty.candidates, [])
   assert.equal(empty.usage.totalTokens, 0)
   assert.equal(empty.evidenceChars, 0)
+})
+
+test('candidate scan retries reasoning-only output and keeps usage from both attempts', async () => {
+  const events = [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { content: '把报告里的公式统一成 Unicode 并导出 Word' } },
+    { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: '已统一公式并导出 Word。' } } },
+  ]
+  const evidence = listSessionEvidence(events)
+  const model = { provider: 'test', model: 'stub' }
+  const prompts = []
+  const requests = []
+  const llm = {
+    stream(options) {
+      requests.push(options)
+      prompts.push(options.messages[0].content[0].text)
+      return (async function* () {
+        if (requests.length === 1) {
+          yield { type: 'reasoning-delta', index: 0, text: 'reasoning only' }
+          yield { type: 'usage', usage: { inputTokens: 1200, outputTokens: 1800, totalTokens: 3000 } }
+          yield { type: 'finish', reason: { kind: 'max-tokens', maxTokens: 4096 } }
+        } else {
+          yield {
+            type: 'text-delta',
+            text: JSON.stringify({
+              candidates: [{
+                title: '报告公式规范化', summary: '把公式统一为可读 Unicode 并导出 Word',
+                kind: 'skill', usedTurns: [1], evidence: '用户明确要求并确认',
+              }],
+            }),
+          }
+          yield { type: 'usage', usage: { inputTokens: 1000, outputTokens: 250, totalTokens: 1250 } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      })()
+    },
+  }
+  const result = await scanSkillCandidates({ llm, model, evidence })
+  assert.equal(requests.length, 2)
+  assert.equal(requests[0].reasoningEffort, 'low')
+  assert.equal(requests[0].maxTokens, 4096)
+  assert.equal(requests[1].reasoningEffort, 'off')
+  assert.equal(requests[1].maxTokens, 8192)
+  assert.match(prompts[1], /输出额度/)
+  assert.match(prompts[1], /重要修正/)
+  assert.equal(result.usage.totalTokens, 4250)
+  assert.equal(result.candidates[0].title, '报告公式规范化')
+
+  const failing = {
+    stream() {
+      return (async function* () {
+        yield { type: 'reasoning-delta', index: 0, text: 'still reasoning' }
+        yield { type: 'usage', usage: { inputTokens: 1000, outputTokens: 1800, totalTokens: 2800 } }
+        yield { type: 'finish', reason: { kind: 'max-tokens', maxTokens: 4096 } }
+      })()
+    },
+  }
+  await assert.rejects(
+    () => scanSkillCandidates({ llm: failing, model, evidence }),
+    (error) => error.code === 'MODEL_OUTPUT_TRUNCATED'
+      && /输出上限/.test(error.message)
+      && error.usage.totalTokens === 5600,
+  )
 })
 
 test('skill scoping selects relevant turns or requested turns', () => {
@@ -485,6 +554,8 @@ test('Skill prompt carries focus, constraints, strictness and scoped turns', asy
   assert.match(prompt, /keySkills/)
   assert.match(prompt, /范围约束/)
   assert.match(prompt, /局部修复或支线/)
+  assert.equal(captured.maxTokens, 12288)
+  assert.equal(captured.reasoningEffort, 'high')
 })
 
 test('Skill prompt includes whole-session evidence and later user corrections', async () => {
@@ -581,6 +652,119 @@ test('model output is retried on invalid JSON and weak names are refined', async
   assert.match(result.generationNote, /格式重试/)
   assert.match(result.generationNote, /名称与能力信息已优化/)
   assert.equal(calls.length, 3)
+})
+
+test('Skill generation retries reasoning-only output with reduced effort and a larger cap', async () => {
+  const excerpt = buildSkillExcerpt({
+    events: [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: '写一个自动化周报流程' } },
+      { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: '# 周报流程\n1. 收集数据\n2. 生成报表\n3. 发送确认' } } },
+    ],
+  })
+  const calls = []
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      return (async function* () {
+        if (calls.length === 1) {
+          yield { type: 'reasoning-delta', index: 0, text: 'long reasoning pass' }
+          yield { type: 'usage', usage: { inputTokens: 3000, outputTokens: 4000, totalTokens: 7000 } }
+          yield { type: 'finish', reason: { kind: 'max-tokens', maxTokens: 12288 } }
+        } else {
+          yield {
+            type: 'text-delta',
+            text: JSON.stringify({
+              title: '自动化周报流程', summary: '收集数据后生成周报并发送确认', category: 'workflow',
+              tags: ['周报', '自动化'], whenToUse: '每周整理数据并产出周报时',
+              keySkills: ['数据汇总', '周报生成', '结果校验'],
+              content: '# 自动化周报流程\n\n## 适用场景\n每周汇总数据。\n\n## 步骤\n1. 收集数据。\n2. 生成报表。\n3. 检查并发送。\n\n## 验证\n核对数据完整性。',
+            }),
+          }
+          yield { type: 'usage', usage: { inputTokens: 3200, outputTokens: 500, totalTokens: 3700 } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      })()
+    },
+  }
+  const result = await generateArtifact({ kind: 'skill', excerpt, llm, model: { provider: 'test', model: 'stub' } })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].reasoningEffort, 'high')
+  assert.equal(calls[0].maxTokens, 12288)
+  assert.equal(calls[1].reasoningEffort, 'off')
+  assert.equal(calls[1].maxTokens, 16384)
+  assert.equal(result.generator, 'model')
+  assert.equal(result.usage.totalTokens, 10700)
+  assert.match(result.generationNote, /含 1 次额度重试/)
+})
+
+test('model calls respect advertised reasoning levels and fall back when support is rejected', async () => {
+  const model = { provider: 'test', model: 'stub' }
+  const seen = []
+  const makeLlm = ({ efforts, failEffort = false } = {}) => ({
+    ...(efforts === undefined
+      ? {}
+      : {
+        async resolveModelInfo() {
+          if (efforts === null) return {}
+          return { reasoning: { efforts: efforts.map((id) => ({ id })), defaultEffort: 'high' } }
+        },
+      }),
+    stream(options) {
+      seen.push(options)
+      return (async function* () {
+        if (failEffort && options.reasoningEffort) {
+          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'UNSUPPORTED_REASONING_EFFORT', message: 'unsupported' } } }
+          return
+        }
+        yield { type: 'text-delta', text: '{"ok":true}' }
+        yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  })
+  const run = (llm, reasoningPreference) => streamModel({
+    llm, model, system: 's', prompt: 'p', maxTokens: 100, reasoningPreference,
+  })
+
+  await run(makeLlm({ efforts: ['off', 'high'] }), ['low', 'off'])
+  assert.equal(seen.at(-1).reasoningEffort, 'off')
+
+  await run(makeLlm({ efforts: null }), ['low', 'off'])
+  assert.equal('reasoningEffort' in seen.at(-1), false)
+
+  const unsupported = makeLlm({ failEffort: true })
+  await run(unsupported, ['low', 'off'])
+  assert.equal(seen.at(-2).reasoningEffort, 'low')
+  assert.equal('reasoningEffort' in seen.at(-1), false)
+
+  await run(makeLlm({ efforts: ['high', 'max'] }), ['low', 'off'])
+  assert.equal(seen.at(-1).reasoningEffort, 'high')
+})
+
+test('reasoning-only responses are reported as empty or truncated instead of a generic failure', async () => {
+  const model = { provider: 'test', model: 'stub' }
+  const makeLlm = (finishKind) => ({
+    stream() {
+      return (async function* () {
+        yield { type: 'reasoning-delta', index: 0, text: 'only reasoning' }
+        yield { type: 'usage', usage: { inputTokens: 100, outputTokens: 200, totalTokens: 300 } }
+        yield { type: 'finish', reason: finishKind === 'max-tokens' ? { kind: 'max-tokens', maxTokens: 4096 } : { kind: 'stop' } }
+      })()
+    },
+  })
+  await assert.rejects(
+    () => streamModel({ llm: makeLlm('stop'), model, system: 's', prompt: 'p', maxTokens: 4096 }),
+    (error) => error.code === 'MODEL_OUTPUT_EMPTY'
+      && /只返回了推理内容/.test(error.message)
+      && error.usage.totalTokens === 300,
+  )
+  await assert.rejects(
+    () => streamModel({ llm: makeLlm('max-tokens'), model, system: 's', prompt: 'p', maxTokens: 4096 }),
+    (error) => error.code === 'MODEL_OUTPUT_TRUNCATED'
+      && /输出上限/.test(error.message)
+      && error.usage.totalTokens === 300,
+  )
 })
 
 test('model output without key skills gets one focused metadata refinement', async () => {
