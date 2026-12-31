@@ -8,6 +8,7 @@ import { buildExcerpt, buildSkillExcerpt, focusSearchTerms, parseTurnSpec } from
 import { generateArtifact, localNote, localSkill } from '../lib/generator.js'
 import { LibraryStore, MAX_SELECTED_SKILLS } from '../lib/store.js'
 import { LibraryService } from '../lib/service.js'
+import { createLibraryRoute } from '../lib/routes.js'
 import { createLibraryTool } from '../lib/tool.js'
 import { estimateTokens, normalizeTags } from '../lib/text.js'
 
@@ -136,6 +137,52 @@ test('skill scoping selects relevant turns or requested turns', () => {
   assert.throws(() => parseTurnSpec('2;abc'), (error) => error.code === 'INVALID_TURNS')
 })
 
+test('local fallback names describe the outcome instead of copying short user fragments', () => {
+  const formula = buildSkillExcerpt({
+    events: [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: '有乱码' } },
+      { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: [
+        { type: 'text', text: '确实是公式里的 LaTeX 标记没有被预览器渲染。已修正：所有公式改成纯 Unicode 文本，去掉行尾硬换行。' },
+      ] } } },
+    ],
+    title: '油猴自动完成课程与题库获取',
+  })
+  const skill = localSkill(formula)
+  assert.match(skill.title, /公式乱码修复/)
+  assert.notEqual(skill.title, '有乱码')
+  assert.match(skill.summary, /^公式乱码修复：/)
+  assert.doesNotMatch(skill.summary, /^确实是/)
+
+  const sectionHeadings = buildSkillExcerpt({
+    events: [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: '有乱码' } },
+      { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: [
+        { type: 'text', text: '# 有乱码\n\n## 适用场景\n文档公式无法显示。\n\n## 前置条件\n准备 Word 文档。\n\n## 修复步骤\n已修正：把公式改为纯 Unicode 文本。' },
+      ] } } },
+    ],
+    title: '油猴自动完成课程与题库获取',
+  })
+  const sectionSkill = localSkill(sectionHeadings)
+  assert.match(sectionSkill.title, /乱码修复$/)
+  assert.notEqual(sectionSkill.title, '前置条件')
+
+  const data = buildSkillExcerpt({
+    events: [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: 'E样为296' } },
+      { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: [
+        { type: 'text', text: '已按 E样＝296 mV 更正原始数据，并重新计算、更新两份 Word 文档和报告。' },
+      ] } } },
+    ],
+    title: '根据图片完成五六部分并输出Word',
+  })
+  const dataSkill = localSkill(data)
+  assert.match(dataSkill.title, /E 样数据校正/)
+  assert.notEqual(dataSkill.title, 'E样为296')
+})
+
 test('local extraction costs zero model tokens', () => {
   const excerpt = buildExcerpt({
     events: [
@@ -233,6 +280,52 @@ test('Skill prompt carries focus, constraints, strictness and scoped turns', asy
   assert.match(prompt, /不要包含具体业务数字/)
   assert.match(prompt, /严格依据/)
   assert.match(prompt, /第 1 轮/)
+})
+
+test('model output is retried on invalid JSON and weak names are refined', async () => {
+  const excerpt = buildSkillExcerpt({
+    events: [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: '有乱码' } },
+      { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: [
+        { type: 'text', text: '已修正：所有公式改成纯 Unicode 文本。' },
+      ] } } },
+    ],
+  })
+  const calls = []
+  const validWeak = {
+    title: '有乱码', summary: '确实是公式乱码，已修正。', category: 'docs', tags: ['公式'],
+    whenToUse: '遇到 Word 公式乱码时',
+    content: '# 修复公式乱码\n\n## 步骤\n1. 把 LaTeX 公式改为 Unicode 文本。\n2. 重新打开文档检查显示。\n\n## 注意\n公式必须可读。',
+  }
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const prompt = options.messages[0].content[0].text
+      return (async function* () {
+        if (prompt.includes('重新起名称')) {
+          yield { type: 'text-delta', text: JSON.stringify({ title: '公式乱码修复', summary: '修复 Word 公式乱码，并输出可读的 Unicode 文本。' }) }
+          yield { type: 'usage', usage: { inputTokens: 50, outputTokens: 20, totalTokens: 70 } }
+        } else if (!prompt.includes('重要修正')) {
+          // Raw unescaped LaTeX commands such as \sqrt are not valid JSON escapes.
+          yield { type: 'text-delta', text: '{"title":"有乱码","summary":"确实是公式乱码","category":"docs","content":"# 修复公式乱码\\n\\n步骤：改成 Unicode；原式 \\sqrt{2} 无法解析"}' }
+          yield { type: 'usage', usage: { inputTokens: 100, outputTokens: 30, totalTokens: 130 } }
+        } else {
+          yield { type: 'text-delta', text: JSON.stringify(validWeak) }
+          yield { type: 'usage', usage: { inputTokens: 120, outputTokens: 40, totalTokens: 160 } }
+        }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const result = await generateArtifact({ kind: 'skill', excerpt, llm, model: { provider: 'test', model: 'stub' } })
+  assert.equal(result.generator, 'model')
+  assert.equal(result.title, '公式乱码修复')
+  assert.match(result.summary, /^修复 Word 公式乱码/)
+  assert.equal(result.usage.totalTokens, 360)
+  assert.match(result.generationNote, /格式重试/)
+  assert.match(result.generationNote, /标题摘要已优化/)
+  assert.equal(calls.length, 3)
 })
 
 test('library store versions, verifies, searches and persists selections', async () => {
@@ -379,6 +472,141 @@ test('service generates a scoped Skill and persists its generation requirements'
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('service reuses duplicate outcomes and refreshes metadata with accumulated usage', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'achievement-service-dedupe-test-'))
+  try {
+    const store = await new LibraryStore(root).init()
+    const events = [
+      { seq: 1, type: 'user/message', data: { content: '写一个自动化周报流程' } },
+      { seq: 2, type: 'assistant/message', data: { message: { content: '# 自动化周报流程\n\n## 适用场景\n每周汇总数据。\n\n## 步骤\n1. 收集数据。\n2. 生成报表。\n3. 检查并发送。' } } },
+    ]
+    const live = {
+      header: { cwd: 'C:\\work' },
+      snapshotEvents: () => events,
+      requestHeader: () => ({ config: { provider: 'test', model: 'stub' } }),
+    }
+    const prompts = []
+    const llm = {
+      stream(options) {
+        const prompt = options.messages[0].content[0].text
+        prompts.push(prompt)
+        return (async function* () {
+          if (prompt.includes('重新起名称')) {
+            yield {
+              type: 'text-delta',
+              text: JSON.stringify({ title: '周报自动化生成', summary: '自动整理每周数据并生成周报，减少重复整理工作。' }),
+            }
+            yield { type: 'usage', usage: { inputTokens: 24, outputTokens: 16, totalTokens: 40 } }
+          } else {
+            const payload = {
+              title: '自动化周报流程', summary: '收集数据后生成周报并发送确认', category: 'workflow',
+              tags: ['周报', '自动化'], whenToUse: '每周整理数据并产出周报时',
+              content: '# 自动化周报流程\n\n## 适用场景\n每周汇总数据。\n\n## 步骤\n1. 收集数据。\n2. 生成报表。\n3. 检查并发送。',
+            }
+            yield { type: 'text-delta', text: JSON.stringify(payload) }
+            yield { type: 'usage', usage: { inputTokens: 200, outputTokens: 50, totalTokens: 250 } }
+          }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    }
+    const ctx = {
+      get(name) {
+        if (name === 'sessions') return { get: (id) => (id === 'session-test' ? live : undefined) }
+        if (name === 'llm') return llm
+        return undefined
+      },
+    }
+    const service = new LibraryService({ ctx, store, ready: Promise.resolve(store) })
+
+    const first = await service.generate({ sessionId: 'session-test', kind: 'note' })
+    assert.equal(first.duplicate, false)
+    assert.equal(first.generator, 'model')
+    assert.equal(first.item.title, '自动化周报流程')
+    assert.equal(first.item.usage.totalTokens, 250)
+
+    const second = await service.generate({ sessionId: 'session-test', kind: 'note' })
+    assert.equal(second.duplicate, true)
+    assert.equal(second.item.id, first.item.id)
+    assert.equal(second.usage.totalTokens, 250)
+    assert.equal(store.snapshot().items.length, 1)
+
+    const renamed = await service.renameItem(first.item.id)
+    assert.equal(renamed.item.title, '周报自动化生成')
+    assert.match(renamed.item.summary, /自动整理每周数据/)
+    assert.equal(renamed.usage.totalTokens, 40)
+    assert.equal(renamed.item.usage.inputTokens, 224)
+    assert.equal(renamed.item.usage.outputTokens, 66)
+    assert.equal(renamed.item.usage.totalTokens, 290)
+    assert.equal(renamed.item.version, 2)
+    assert.equal(renamed.item.versions.at(-1).note, 'metadata refresh')
+    assert.match(renamed.item.generationNote, /重命名/)
+    assert.equal(store.snapshot().items.length, 1)
+    assert.equal(store.getItem(first.item.id).title, '周报自动化生成')
+    assert.match(prompts.at(-1), /重新起名称/)
+    assert.equal(prompts.length, 3)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('library route defaults text artifacts to model refinement and preserves opt-out', async () => {
+  const calls = []
+  const service = {
+    async generate(input) {
+      calls.push(input)
+      return { item: { id: 'art-test' }, duplicate: false }
+    },
+  }
+  const route = createLibraryRoute(service)
+  const send = (body) => route.fetch(new Request('http://127.0.0.1/api/achievement.library', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }))
+  const defaulted = await send({ action: 'generate', sessionId: 'session-test', kind: 'note' })
+  const optedOut = await send({ action: 'generate', sessionId: 'session-test', kind: 'note', useModel: false })
+  assert.equal(defaulted.status, 200)
+  assert.equal(optedOut.status, 200)
+  assert.equal(calls[0].useModel, true)
+  assert.equal(calls[1].useModel, false)
+})
+
+test('failed model attempts retain consumed usage on the local fallback', async () => {
+  const excerpt = buildSkillExcerpt({
+    events: [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: '有乱码' } },
+      { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: [
+        { type: 'text', text: '已修正：所有公式改成纯 Unicode 文本。' },
+      ] } } },
+    ],
+  })
+  let calls = 0
+  const llm = {
+    stream() {
+      calls += 1
+      return (async function* () {
+        yield { type: 'text-delta', text: '{"title":"有乱码","summary":"确实是公式乱码","category":"docs","content":"# 修复公式乱码\\n\\n步骤：改成 Unicode；原式 \\sqrt{2} 无法解析"}' }
+        yield { type: 'usage', usage: { inputTokens: 8, outputTokens: 3, totalTokens: 11 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const result = await generateArtifact({
+    kind: 'skill', excerpt, llm, model: { provider: 'test', model: 'stub' },
+  })
+  assert.equal(result.generator, 'extractive')
+  assert.match(result.title, /公式乱码修复/)
+  assert.equal(calls, 2)
+  assert.equal(result.usage.inputTokens, 16)
+  assert.equal(result.usage.outputTokens, 6)
+  assert.equal(result.usage.totalTokens, 22)
+  assert.match(result.generationNote, /已降级/)
+  assert.match(result.generationNote, /已消耗 22 tokens/)
+  assert.doesNotMatch(result.generationNote, /0 模型 token/)
 })
 
 test('library tool returns compact search results and full content on get', async () => {

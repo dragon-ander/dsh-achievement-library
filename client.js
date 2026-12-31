@@ -122,7 +122,7 @@ window.__ModuleLoader__.load({
       errorMessage: null,
       modal: null,
       busy: null,
-      useModelForText: false,
+      useModelForText: true,
       skillDraft: null,
       lastLoadedAt: 0,
     }
@@ -251,7 +251,16 @@ window.__ModuleLoader__.load({
       try {
         const result = await apiPost(payload)
         await refreshLibrary()
-        updateUi({ busy: null, modal: { type: 'item', itemId: result.item.id, justCreated: true }, errorMessage: null })
+        updateUi({
+          busy: null,
+          modal: {
+            type: 'item',
+            itemId: result.item.id,
+            justCreated: !result.duplicate,
+            duplicate: result.duplicate === true,
+          },
+          errorMessage: null,
+        })
       } catch (error) {
         const modal = kind === 'skill' && options
           ? { type: 'skill-options', sessionId }
@@ -267,6 +276,17 @@ window.__ModuleLoader__.load({
         return true
       } catch (error) {
         updateUi({ errorMessage: error?.message || '更新成果失败。' })
+        return false
+      }
+    }
+    async function renameArtifact(id) {
+      try {
+        await apiPost({ action: 'rename', id })
+        await refreshLibrary()
+        updateUi({ errorMessage: null })
+        return true
+      } catch (error) {
+        updateUi({ errorMessage: error?.message || '智能重命名失败。' })
         return false
       }
     }
@@ -549,6 +569,7 @@ window.__ModuleLoader__.load({
       const [editing, setEditing] = useState(false)
       const [draft, setDraft] = useState(() => EmptyDraft(item))
       const [pending, setPending] = useState(false)
+      const [renaming, setRenaming] = useState(false)
       const [confirmDelete, setConfirmDelete] = useState(false)
       const [showVersions, setShowVersions] = useState(false)
 
@@ -593,6 +614,14 @@ window.__ModuleLoader__.load({
           if (ok) updateUi({ modal: null })
         } finally { setPending(false) }
       }
+      const smartRename = async () => {
+        setRenaming(true)
+        try {
+          await renameArtifact(item.id)
+        } finally {
+          setRenaming(false)
+        }
+      }
       const openSource = async () => {
         if (!item.sourceSessionId) return
         try {
@@ -620,6 +649,10 @@ window.__ModuleLoader__.load({
         h('button', { type: 'button', className: 'al-btn', onClick: () => { setEditing(false); setDraft(EmptyDraft(item)) }, disabled: pending }, '取消编辑'))
         : h('div', { className: 'al-row', style: { marginTop: '12px' } },
           h('button', { type: 'button', className: 'al-btn', onClick: () => setEditing(true), disabled: pending }, '编辑'),
+          h('button', {
+            type: 'button', className: 'al-btn', onClick: smartRename, disabled: pending || renaming,
+            title: '使用一次小模型调用，根据成果正文优化标题和摘要',
+          }, renaming ? '重命名中…' : '智能重命名'),
           item.status === 'verified'
             ? h('button', { type: 'button', className: 'al-btn', onClick: () => setStatus('draft'), disabled: pending }, '退回草稿')
             : h('button', { type: 'button', className: 'al-btn al-btn-success', onClick: () => setStatus('verified'), disabled: pending }, h(Glyph, { name: 'check', size: 13 }), '标记已验证'),
@@ -688,7 +721,11 @@ window.__ModuleLoader__.load({
         body,
         h('div', { className: 'al-divider' }),
         actions,
-        modal.justCreated && item.status === 'draft' ? h('div', { className: 'al-banner', style: { marginTop: '12px' } }, '已保存为草稿。检查无误后点击“标记已验证”，它才会进入新会话的可检索清单。') : null)
+        modal.duplicate
+          ? h('div', { className: 'al-banner', style: { marginTop: '12px' } }, '相同内容已在成果库中，未重复创建。')
+          : modal.justCreated && item.status === 'draft'
+            ? h('div', { className: 'al-banner', style: { marginTop: '12px' } }, '已保存为草稿。检查无误后点击“标记已验证”，它才会进入新会话的可检索清单。')
+            : null)
     }
 
     function MenuModal({ modal }) {
@@ -708,7 +745,7 @@ window.__ModuleLoader__.load({
           disabled: Boolean(current.busy),
         },
         h('span', { className: 'al-action-title' }, h(Glyph, { name: 'bolt', size: 15 }), '制成 Skill'),
-        h('span', { className: 'al-action-desc' }, '先填写提炼内容、限制与参考范围，再从当前会话提炼 Skill 草稿。一次受控模型调用，可自动降级为本地抽取。'),
+        h('span', { className: 'al-action-desc' }, '先填写提炼内容、限制与参考范围，再从当前会话提炼 Skill 草稿。受控模型提炼（输出上限 1800 tokens），可自动降级为本地抽取。'),
         ),
         h('button', {
           type: 'button', className: 'al-action-card',
@@ -716,14 +753,14 @@ window.__ModuleLoader__.load({
           disabled: Boolean(current.busy),
         },
         h('span', { className: 'al-action-title' }, h(Glyph, { name: 'book', size: 15 }), '文本描述成果'),
-        h('span', { className: 'al-action-desc' }, '生成精简的成果说明并自动分类。默认本地抽取，不消耗模型 token；勾选下方选项才使用模型精炼。'),
+        h('span', { className: 'al-action-desc' }, '默认使用受控模型生成清晰的成果名称、摘要并自动分类（输出上限约 500 tokens）；取消下方选项可改用本地抽取（0 模型 token）。'),
         ),
         h('label', { className: 'al-check' },
           h('input', {
             type: 'checkbox', checked: current.useModelForText,
             onChange: (event) => toggleModelForText(event.target.checked),
           }),
-          '用模型精炼文本成果（额外一次、输出上限约 420 tokens）'),
+          '用模型精炼文本成果（推荐；输出上限约 500 tokens，格式异常或名称过弱时可能追加受控调用）'),
         h('button', {
           type: 'button', className: 'al-action-card', onClick: openLibraryPage,
         },
@@ -797,7 +834,7 @@ window.__ModuleLoader__.load({
           }),
           '严格依据来源内容（会话未提及的步骤、依赖或事实不要自行补全，可标注“待确认”）'),
         h('div', { className: 'al-banner', style: { marginTop: '12px' } },
-          '将只调用一次模型（输出上限 1100 tokens）；相关片段在本地匹配并截取，不额外调用模型。当前对话上下文不会增加消息。'),
+          '将调用受控模型（输出上限 1800 tokens，格式异常时最多重试一次；标题或摘要过弱时再优化一次）；相关片段在本地匹配并截取，不额外调用模型。当前对话上下文不会增加消息。'),
         h('div', { className: 'al-row', style: { justifyContent: 'space-between', marginTop: '14px' } },
           h('button', { type: 'button', className: 'al-btn al-btn-ghost', onClick: back, disabled: Boolean(current.busy) }, '返回'),
           h('button', { type: 'button', className: 'al-btn al-btn-primary', onClick: submit, disabled: Boolean(current.busy) }, '生成 Skill 草稿')))
@@ -868,9 +905,9 @@ window.__ModuleLoader__.load({
           h('div', null,
             h('h2', { className: 'al-modal-title' }, isSkill ? '正在提炼 Skill 草稿…' : '正在整理文本成果…'),
             h('p', { className: 'al-modal-sub' }, isSkill
-              ? '正在按你填写的提炼要求与限制，参考选定的会话轮次整理 Skill；只调用一次受控模型（有输出上限），不可用时降级为本地抽取。当前对话上下文不会增加消息。'
+              ? '正在按你填写的提炼要求与限制，参考选定的会话轮次整理 Skill；使用受控模型（输出上限 1800 tokens，格式异常时最多重试一次；弱名称会再优化一次），不可用时降级为本地抽取。当前对话上下文不会增加消息。'
               : current.useModelForText
-                ? '将使用一次有输出上限的模型调用精炼成果。当前对话上下文不会增加消息。'
+                ? '将使用受控模型生成名称、摘要与分类（输出上限约 500 tokens，格式异常或名称过弱时可能追加调用）。当前对话上下文不会增加消息。'
                 : '正在本地抽取当前会话成果，不调用模型、不消耗模型 token。当前对话上下文不会增加消息。'))))
     }
 
