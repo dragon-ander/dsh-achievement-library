@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { classifyByRules, inferTags, normalizeCategory } from '../lib/categories.js'
-import { buildExcerpt, buildSkillExcerpt, focusSearchTerms, parseTurnSpec } from '../lib/session-content.js'
+import { buildExcerpt, buildSkillExcerpt, focusSearchTerms, listSessionTurns, parseTurnSpec } from '../lib/session-content.js'
 import { generateArtifact, localNote, localSkill } from '../lib/generator.js'
 import { LibraryStore, MAX_SELECTED_SKILLS } from '../lib/store.js'
 import { LibraryService } from '../lib/service.js'
@@ -135,6 +135,38 @@ test('skill scoping selects relevant turns or requested turns', () => {
     (error) => error.code === 'NO_MATCHING_TURNS',
   )
   assert.throws(() => parseTurnSpec('2;abc'), (error) => error.code === 'INVALID_TURNS')
+
+  const defaultScope = buildSkillExcerpt({ events })
+  assert.equal(defaultScope.scope, 'latest')
+  assert.deepEqual(defaultScope.usedTurns, [3])
+  const constraintsOnly = buildSkillExcerpt({ events, scope: 'latest', constraints: '关于季度复盘' })
+  assert.deepEqual(constraintsOnly.usedTurns, [3], 'constraints do not select turns')
+  assert.throws(
+    () => buildSkillExcerpt({ events, scope: 'related' }),
+    (error) => error.code === 'SCOPE_REQUIRES_FOCUS' && error.status === 400,
+  )
+
+  const outline = listSessionTurns(events)
+  assert.equal(outline.total, 3)
+  assert.equal(outline.completed, 3)
+  assert.equal(outline.truncated, false)
+  assert.deepEqual(outline.turns.map((turn) => turn.turn), [1, 2, 3])
+  assert.match(outline.turns[2].user, /季度复盘流程/)
+  assert.match(outline.turns[2].final, /步骤一收集数据/)
+  assert.doesNotMatch(JSON.stringify(outline), /hidden reasoning/)
+
+  const withPendingTurn = [
+    ...events,
+    { seq: 10, type: 'turn/start', data: { turn: 4 } },
+    { seq: 11, type: 'user/message', data: { content: '这一轮还没完成' } },
+  ]
+  const partial = listSessionTurns(withPendingTurn)
+  assert.equal(partial.total, 4)
+  assert.equal(partial.completed, 3)
+  assert.deepEqual(partial.turns.map((turn) => turn.turn), [1, 2, 3])
+  const partialLatest = buildSkillExcerpt({ events: withPendingTurn, scope: 'latest' })
+  assert.deepEqual(partialLatest.usedTurns, [3])
+  assert.equal(partialLatest.totalTurns, 4)
 })
 
 test('local fallback names describe the outcome instead of copying short user fragments', () => {
@@ -285,6 +317,8 @@ test('Skill prompt carries focus, constraints, strictness and scoped turns', asy
   assert.match(prompt, /严格依据/)
   assert.match(prompt, /第 1 轮/)
   assert.match(prompt, /keySkills/)
+  assert.match(prompt, /范围约束/)
+  assert.match(prompt, /局部修复或支线/)
 })
 
 test('model output is retried on invalid JSON and weak names are refined', async () => {
@@ -518,6 +552,7 @@ test('service generates a scoped Skill and persists its generation requirements'
     assert.equal(result.item.requirements.focus, '根据本会话中关于“周报流程”的内容')
     assert.equal(result.item.requirements.constraints, '只提炼步骤')
     assert.deepEqual(result.item.requirements.usedTurns, [1])
+    assert.equal(result.item.requirements.totalTurns, 1)
     assert.equal(result.item.requirements.strict, true)
     assert.equal(result.item.usage.totalTokens, 250)
     assert.deepEqual(result.item.keySkills, ['数据汇总', '周报生成', '结果校验'])
@@ -531,6 +566,88 @@ test('service generates a scoped Skill and persists its generation requirements'
       }),
       (error) => error.code === 'NO_RELEVANT_CONTENT' && error.status === 422,
     )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('scope outline and preview expose exact turns and flag ignored constraints', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'achievement-scope-test-'))
+  try {
+    const store = await new LibraryStore(root).init()
+    const events = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: '帮我准备季度复盘报告' } },
+      { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: '先收集数据，再按模板生成季度复盘报告。' } } },
+      { seq: 4, type: 'turn/start', data: { turn: 2 } },
+      { seq: 5, type: 'user/message', data: { content: '帮我把 Word 公式改成 Unicode' } },
+      { seq: 6, type: 'assistant/message', data: { turn: 2, message: { content: '已修正：把公式改成 Unicode 文本。' } } },
+      { seq: 7, type: 'turn/start', data: { turn: 3 } },
+      { seq: 8, type: 'user/message', data: { content: '把按钮放到工具栏右边' } },
+      { seq: 9, type: 'assistant/message', data: { turn: 3, message: { content: '可以放在完全权限右侧，并保留间距。' } } },
+    ]
+    const live = {
+      header: { cwd: 'C:\\work' },
+      snapshotEvents: () => events,
+      requestHeader: () => ({ config: { provider: 'test', model: 'stub' } }),
+    }
+    const ctx = {
+      get(name) {
+        if (name === 'sessions') return { get: (id) => (id === 'session-scope' ? live : undefined) }
+        return undefined
+      },
+    }
+    const service = new LibraryService({ ctx, store, ready: Promise.resolve(store) })
+
+    const outline = await service.outlineSession('session-scope')
+    assert.equal(outline.total, 3)
+    assert.deepEqual(outline.turns.map((turn) => turn.turn), [1, 2, 3])
+    assert.match(outline.turns[0].user, /季度复盘/)
+    assert.match(outline.turns[2].final, /完全权限右侧/)
+
+    const latest = await service.previewSkillScope({
+      sessionId: 'session-scope', sourceScope: 'latest', focus: '', constraints: '关于季度复盘的内容',
+    })
+    assert.equal(latest.scope, 'latest')
+    assert.deepEqual(latest.usedTurns, [3])
+    assert.equal(latest.totalTurns, 3)
+    assert.deepEqual(latest.previews.map((turn) => turn.turn), [3])
+    assert.ok(latest.warnings.some((warning) => /限制只约束写法/.test(warning)))
+    assert.equal(latest.hasUsableContent, true)
+
+    const focusWithLatest = await service.previewSkillScope({
+      sessionId: 'session-scope', sourceScope: 'latest', focus: '季度复盘',
+    })
+    assert.deepEqual(focusWithLatest.usedTurns, [3])
+    assert.ok(focusWithLatest.warnings.some((warning) => /主题描述只用于提炼/.test(warning)))
+
+    const related = await service.previewSkillScope({
+      sessionId: 'session-scope', sourceScope: 'related', focus: '根据本会话中关于“季度复盘”的内容',
+    })
+    assert.deepEqual(related.usedTurns, [1])
+    assert.equal(related.matchedCount, 1)
+    assert.equal(related.previews[0].turn, 1)
+    assert.equal(related.warnings.length, 0)
+
+    const manual = await service.previewSkillScope({
+      sessionId: 'session-scope', sourceScope: 'turns', turns: '2',
+    })
+    assert.deepEqual(manual.usedTurns, [2])
+    assert.equal(manual.totalTurns, 3)
+
+    await assert.rejects(
+      () => service.generate({ sessionId: 'session-scope', kind: 'skill', sourceScope: 'related' }),
+      (error) => error.code === 'SCOPE_REQUIRES_FOCUS' && error.status === 400,
+    )
+    await assert.rejects(
+      () => service.previewSkillScope({ sessionId: 'session-scope', sourceScope: 'related' }),
+      (error) => error.code === 'SCOPE_REQUIRES_FOCUS',
+    )
+    await assert.rejects(
+      () => service.previewSkillScope({ sessionId: 'session-scope', sourceScope: 'turns', turns: '9' }),
+      (error) => error.code === 'NO_MATCHING_TURNS',
+    )
+    assert.equal(store.snapshot().items.length, 0)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -639,6 +756,41 @@ test('library route defaults text artifacts to model refinement and preserves op
   assert.equal(optedOut.status, 200)
   assert.equal(calls[0].useModel, true)
   assert.equal(calls[1].useModel, false)
+})
+
+test('library route forwards outline and scope preview requests', async () => {
+  const outlined = []
+  const previewed = []
+  const service = {
+    async outlineSession(sessionId) {
+      outlined.push(sessionId)
+      return { total: 2, turns: [{ turn: 1, user: '任务', final: '结果' }] }
+    },
+    async previewSkillScope(input) {
+      previewed.push(input)
+      return { usedTurns: [2], totalTurns: 3 }
+    },
+  }
+  const route = createLibraryRoute(service)
+  const send = (body) => route.fetch(new Request('http://127.0.0.1/api/achievement.library', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }))
+  const outlineResponse = await send({ action: 'outline', sessionId: 'session-test' })
+  const previewResponse = await send({
+    action: 'previewScope', sessionId: 'session-test', sessionTitle: '会话', focus: '季度复盘',
+    constraints: '只提炼步骤', sourceScope: 'turns', turns: '2', strict: false,
+  })
+  assert.equal(outlineResponse.status, 200)
+  assert.equal(previewResponse.status, 200)
+  assert.deepEqual(outlined, ['session-test'])
+  assert.deepEqual(previewed[0], {
+    sessionId: 'session-test', sessionTitle: '会话', focus: '季度复盘',
+    constraints: '只提炼步骤', sourceScope: 'turns', turns: '2', strict: false,
+  })
+  assert.deepEqual(await outlineResponse.json(), { total: 2, turns: [{ turn: 1, user: '任务', final: '结果' }] })
+  assert.deepEqual(await previewResponse.json(), { usedTurns: [2], totalTurns: 3 })
 })
 
 test('smart rename reopens the source session model for older local drafts', async () => {

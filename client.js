@@ -63,6 +63,20 @@ window.__ModuleLoader__.load({
 .al-purpose-box{display:flex;flex-direction:column;gap:8px;padding:11px 12px;margin:6px 0 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}
 .al-purpose-head{font-size:11px;font-weight:600;line-height:1.4;color:var(--dsw-alias-label-secondary)}
 .al-purpose-text{font-size:13px;line-height:1.65;color:var(--dsw-alias-label-primary)}
+.al-scope-note{font-size:10.5px;line-height:1.5;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.al-scope-preview{display:flex;flex-direction:column;gap:5px;margin-top:10px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-base)}
+.al-scope-title{font-size:11px;font-weight:600;line-height:1.5;color:var(--dsw-alias-label-secondary)}
+.al-scope-summary{font-size:12px;font-weight:600;line-height:1.5;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+.al-scope-turn{display:flex;flex-direction:column;gap:2px;padding:7px 9px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-1)}
+.al-scope-turn-title{font-size:11px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.al-scope-turn-text{font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.al-outline{margin-top:10px}
+.al-outline-list{display:flex;flex-direction:column;gap:6px;max-height:260px;overflow:auto;margin-top:6px;padding-right:3px}
+.al-outline-row{display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:9px;background:var(--dsw-alias-bg-base)}
+.al-outline-body{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}
+.al-outline-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.al-outline-user{font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+.al-outline-final{font-size:11px;line-height:1.5;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
 .al-card-meta{display:flex;gap:8px;flex-wrap:wrap;align-items:center;color:var(--dsw-alias-label-secondary);font-size:10.5px;line-height:1.4;margin-top:2px}
 .al-badge{display:inline-flex;align-items:center;gap:3px;padding:1px 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);font-size:10px;line-height:1.6;white-space:nowrap;max-width:100%}
 .al-badge-verified{color:var(--dsw-alias-state-success-primary);border-color:var(--dsw-alias-state-success-primary)}
@@ -220,7 +234,7 @@ window.__ModuleLoader__.load({
       updateUi({
         modal: { type: 'skill-options', sessionId },
         errorMessage: null,
-        skillDraft: { focus: '', constraints: '', sourceScope: 'related', turns: '', strict: true },
+        skillDraft: { focus: '', constraints: '', sourceScope: 'latest', turns: '', strict: true },
       })
     }
     function openItem(itemId) {
@@ -249,7 +263,7 @@ window.__ModuleLoader__.load({
         Object.assign(payload, {
           focus: options.focus ?? '',
           constraints: options.constraints ?? '',
-          sourceScope: options.sourceScope || 'related',
+          sourceScope: options.sourceScope || 'latest',
           turns: options.turns ?? '',
           strict: options.strict !== false,
         })
@@ -389,6 +403,69 @@ window.__ModuleLoader__.load({
         ...skills.slice(0, max).map((skill, index) => h('span', { className: 'al-key-chip', key: `${skill}-${index}` }, skill)))
     }
 
+    function parseSelectedTurns(value) {
+      const result = new Set()
+      for (const part of String(value ?? '').split(/[,，\s]+/).filter(Boolean)) {
+        const single = part.match(/^(\d+)$/)
+        if (single) {
+          const turn = Number(single[1])
+          if (turn > 0) result.add(turn)
+          continue
+        }
+        const range = part.match(/^(\d+)\s*[-~–—]\s*(\d+)$/)
+        if (!range) continue
+        const start = Number(range[1])
+        const end = Number(range[2])
+        if (start < 1 || end < start || end - start > 200) continue
+        for (let turn = start; turn <= end; turn += 1) result.add(turn)
+      }
+      return [...result].sort((a, b) => a - b)
+    }
+
+    function formatTurnRanges(turns, dash = '–', separator = '、') {
+      const sorted = [...new Set((turns || []).map(Number).filter((turn) => Number.isInteger(turn) && turn > 0))]
+        .sort((a, b) => a - b)
+      const parts = []
+      let start = null
+      let previous = null
+      for (const turn of sorted) {
+        if (start === null) {
+          start = previous = turn
+          continue
+        }
+        if (turn === previous + 1) {
+          previous = turn
+          continue
+        }
+        parts.push(start === previous ? String(start) : `${start}${dash}${previous}`)
+        start = previous = turn
+      }
+      if (start !== null) parts.push(start === previous ? String(start) : `${start}${dash}${previous}`)
+      return parts.join(separator)
+    }
+
+    function scopeSummary(item, isPreview = false) {
+      const requirements = isPreview ? item : item?.requirements
+      if (!requirements) return ''
+      const used = Array.isArray(requirements.usedTurns) ? requirements.usedTurns : []
+      const total = Number.isInteger(requirements.totalTurns) ? requirements.totalTurns : 0
+      let summary = ''
+      if (!used.length) {
+        summary = '取材：最近消息片段（无完整轮次）'
+      } else if (total > 0 && used.length >= total) {
+        summary = `取材：全部 ${total} 轮`
+      } else if (used.length === 1) {
+        summary = total > 1
+          ? `取材：第 ${used[0]} 轮 / 共 ${total} 轮（仅取此轮）`
+          : `取材：第 ${used[0]} 轮（仅取此轮）`
+      } else {
+        summary = `取材：第 ${formatTurnRanges(used)} 轮${total ? ` / 共 ${total} 轮` : ''}`
+      }
+      const legacyEmptyTopic = requirements.scope === 'related' && !requirements.focus
+      const risky = !isPreview && (legacyEmptyTopic || (requirements.constraints && !requirements.focus && requirements.scope !== 'turns'))
+      return risky ? `${summary} · 未填提炼主题` : summary
+    }
+
     function ComposerActions(props) {
       const current = useStore()
       const sessionId = props?.sessionId
@@ -444,6 +521,7 @@ window.__ModuleLoader__.load({
     }
 
     function ItemCard({ item, categories }) {
+      const scope = scopeSummary(item)
       return h('div', {
         className: 'al-card', role: 'button', tabIndex: 0,
         onClick: () => openItem(item.id),
@@ -465,6 +543,7 @@ window.__ModuleLoader__.load({
       item.keySkills?.length
         ? h(KeySkills, { skills: item.keySkills, max: 5, label: '关键技能' })
         : item.tags?.length ? h(Tags, { tags: item.tags, max: 4 }) : null,
+      scope ? h('div', { className: 'al-scope-note' }, scope) : null,
       h('div', { className: 'al-card-meta' },
         h('span', null, `v${item.version}`),
         h('span', null, generatorLabel(item.generator)),
@@ -501,7 +580,7 @@ window.__ModuleLoader__.load({
       const header = h('div', { className: 'al-head' },
         h('div', null,
           h('h1', { className: 'al-title' }, h(Glyph, { name: 'book', size: 22 }), '成果库'),
-          h('p', { className: 'al-subtitle' }, '自动分类、版本化保存会话成果。每张卡片突出「核心作用」与「关键技能」。草稿不会进入新会话；只有“已验证”的成果可通过轻量检索被使用。在对话输入区的「成果库」菜单中可将当前会话加入成果库或制作 Skill。')),
+          h('p', { className: 'al-subtitle' }, '自动分类、版本化保存会话成果。每张卡片突出「核心作用」「关键技能」与取材轮次。草稿不会进入新会话；只有“已验证”的成果可通过轻量检索被使用。在对话输入区的「成果库」菜单中可将当前会话加入成果库或制作 Skill。')),
         h('div', { className: 'al-row' },
           h('button', { type: 'button', className: 'al-btn', onClick: () => refreshLibrary(), disabled: current.loading },
             h(Glyph, { name: 'refresh', size: 14 }), current.loading ? '刷新中…' : '刷新'),
@@ -609,6 +688,13 @@ window.__ModuleLoader__.load({
             !current.loading ? h('button', { type: 'button', className: 'al-btn', onClick: () => refreshLibrary() }, '重新读取') : null,
             h('button', { type: 'button', className: 'al-btn', onClick: closeModal }, '关闭')))
       }
+      const scope = scopeSummary(item)
+      let scopeWarning = ''
+      if (item.requirements?.scope === 'related' && !item.requirements?.focus) {
+        scopeWarning = `这张成果由旧版“空主题的相关匹配”生成，当时实际只取了最近一轮${item.requirements?.constraints ? '，限制也未参与取材' : ''}；请核对上方取材轮次是否符合预期。`
+      } else if (item.requirements?.constraints && !item.requirements?.focus && item.requirements?.scope !== 'turns') {
+        scopeWarning = '生成时没有填写“想提炼什么”，限制只约束写法、未参与取材；请核对上方取材轮次是否符合预期。'
+      }
 
       const setStatus = async (status) => {
         setPending(true)
@@ -671,7 +757,8 @@ window.__ModuleLoader__.load({
       const purposeBox = h('div', { className: 'al-purpose-box' },
         h('div', { className: 'al-purpose-head' }, item.kind === 'skill' ? '核心作用' : '内容概要'),
         h('div', { className: 'al-purpose-text' }, item.summary || '（暂无说明）'),
-        h(KeySkills, { skills: item.keySkills, max: 5, label: '关键技能' }))
+        h(KeySkills, { skills: item.keySkills, max: 5, label: '关键技能' }),
+        scope ? h('div', { className: 'al-scope-note' }, scope) : null)
 
       const actions = editing ? h('div', { className: 'al-row', style: { marginTop: '12px' } },
         h('button', { type: 'button', className: 'al-btn al-btn-primary', onClick: saveEdit, disabled: pending || !draft.content.trim() }, pending ? '保存中…' : '保存修改'),
@@ -725,6 +812,7 @@ window.__ModuleLoader__.load({
           h('textarea', { className: 'al-textarea', style: { minHeight: '260px', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' }, value: draft.content, onChange: (event) => setDraft({ ...draft, content: event.target.value }) })))
         : h('div', null,
           purposeBox,
+          scopeWarning ? h('div', { className: 'al-banner al-banner-warn', style: { margin: '8px 0 0' } }, scopeWarning) : null,
           item.whenToUse ? h('div', { className: 'al-muted', style: { marginTop: '6px' } }, `适用场景：${item.whenToUse}`) : null,
           item.requirements ? h('div', { className: 'al-muted', style: { marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '3px' } },
             item.requirements.focus ? h('div', null, `提炼要求：${item.requirements.focus}`) : null,
@@ -777,7 +865,7 @@ window.__ModuleLoader__.load({
           disabled: Boolean(current.busy),
         },
         h('span', { className: 'al-action-title' }, h(Glyph, { name: 'bolt', size: 15 }), '制成 Skill'),
-        h('span', { className: 'al-action-desc' }, '先填写提炼内容、限制与参考范围，再从当前会话提炼出带「核心作用」与「关键技能」的 Skill 草稿。受控模型输出上限 1800 tokens，可自动降级为本地抽取。'),
+        h('span', { className: 'al-action-desc' }, '先查看会话目录与取材预览，选定要提炼的轮次，再生成带「核心作用」与「关键技能」的 Skill 草稿。受控模型输出上限 1800 tokens，可自动降级为本地抽取。'),
         ),
         h('button', {
           type: 'button', className: 'al-action-card',
@@ -804,72 +892,230 @@ window.__ModuleLoader__.load({
 
     function SkillOptionsModal({ modal }) {
       const current = useStore()
-      const draft = current.skillDraft || { focus: '', constraints: '', sourceScope: 'related', turns: '', strict: true }
+      const draft = current.skillDraft || { focus: '', constraints: '', sourceScope: 'latest', turns: '', strict: true }
+      const [outline, setOutline] = useState(null)
+      const [outlineError, setOutlineError] = useState('')
+      const [showOutline, setShowOutline] = useState(false)
+      const [preview, setPreview] = useState(null)
+      const [previewError, setPreviewError] = useState('')
+      const [previewLoading, setPreviewLoading] = useState(true)
+      const [warningAcknowledged, setWarningAcknowledged] = useState(false)
       const setDraft = (patch) => updateUi({ skillDraft: { ...draft, ...patch } })
-      const submit = () => generateFromSession(modal.sessionId, 'skill', false, draft)
+
+      useEffect(() => {
+        let cancelled = false
+        apiPost({ action: 'outline', sessionId: modal.sessionId })
+          .then((result) => {
+            if (cancelled) return
+            setOutline(result)
+            setOutlineError('')
+          })
+          .catch((error) => {
+            if (cancelled) return
+            setOutline(null)
+            setOutlineError(error?.message || '无法读取会话目录。')
+          })
+        return () => { cancelled = true }
+      }, [modal.sessionId])
+
+      const focusValue = draft.focus || ''
+      const constraintsValue = draft.constraints || ''
+      const scopeValue = draft.sourceScope === 'related' && !focusValue.trim() ? 'latest' : (draft.sourceScope || 'latest')
+      const turnsValue = draft.turns || ''
+      const selectedTurns = parseSelectedTurns(turnsValue)
+
+      useEffect(() => {
+        let cancelled = false
+        setPreviewLoading(true)
+        setPreviewError('')
+        setPreview(null)
+        const timer = setTimeout(() => {
+          apiPost({
+            action: 'previewScope',
+            sessionId: modal.sessionId,
+            focus: focusValue,
+            constraints: constraintsValue,
+            sourceScope: scopeValue,
+            turns: turnsValue,
+          }).then((result) => {
+            if (cancelled) return
+            setPreview(result)
+            setPreviewError('')
+          }).catch((error) => {
+            if (cancelled) return
+            setPreview(null)
+            setPreviewError(error?.message || '无法计算取材范围。')
+          }).finally(() => {
+            if (!cancelled) setPreviewLoading(false)
+          })
+        }, 300)
+        return () => {
+          cancelled = true
+          clearTimeout(timer)
+        }
+      }, [modal.sessionId, focusValue, constraintsValue, scopeValue, turnsValue])
+
+      const warningKey = preview?.warnings?.join('\n') || ''
+      useEffect(() => {
+        setWarningAcknowledged(false)
+      }, [warningKey])
+
+      const updateFocus = (value) => {
+        const patch = { focus: value }
+        if (!draft.focus?.trim() && value.trim() && draft.sourceScope === 'latest') patch.sourceScope = 'related'
+        if (!value.trim() && draft.sourceScope === 'related') patch.sourceScope = 'latest'
+        setDraft(patch)
+      }
+      const updateScope = (value) => {
+        setDraft({ sourceScope: value })
+        if (value === 'turns') setShowOutline(true)
+      }
+      const chooseOnlyTurn = (turn) => {
+        setDraft({ sourceScope: 'turns', turns: String(turn) })
+        setShowOutline(true)
+      }
+      const toggleTurn = (turn, checked) => {
+        const next = checked
+          ? [...new Set([...selectedTurns, turn])]
+          : selectedTurns.filter((entry) => entry !== turn)
+        setDraft({ sourceScope: 'turns', turns: formatTurnRanges(next, '-', ',') })
+      }
+      const submit = () => {
+        if (previewLoading || previewError || !preview || preview.hasUsableContent === false) return
+        if (preview.warnings?.length && !warningAcknowledged) return
+        generateFromSession(modal.sessionId, 'skill', false, { ...draft, sourceScope: scopeValue })
+      }
       const back = () => {
         if (current.busy) return
         updateUi({ modal: { type: 'menu', sessionId: modal.sessionId }, errorMessage: null })
       }
-      const scopeHint = draft.sourceScope === 'turns'
-        ? '只使用指定轮次中已完成的最终答复。'
-        : draft.sourceScope === 'latest'
-          ? '只参考最近一轮已完成的最终答复。'
-          : draft.focus?.trim()
-            ? '在本地按描述匹配本会话已完成的对话，不额外调用模型。'
-            : '未填写提炼内容时，默认参考最近一轮已完成的答复。'
+      const scopeHint = scopeValue === 'turns'
+        ? '只使用手动选中的轮次中已完成的最终答复。'
+        : scopeValue === 'latest'
+          ? '只参考最近一轮已完成的最终答复；它不代表整场会话的主题。'
+          : '用本地关键词在已完成的轮次中匹配，最多 4 轮，不额外调用模型。'
+
+      const previewBlock = h('div', { className: 'al-scope-preview' },
+        h('div', { className: 'al-scope-title' }, '取材预览'),
+        previewLoading
+          ? h('div', { className: 'al-muted' }, '正在计算取材范围…')
+          : previewError
+            ? h('div', { className: 'al-banner al-banner-error', style: { margin: '4px 0 0' } }, previewError)
+            : preview
+              ? h(React.Fragment, null,
+                h('div', { className: 'al-scope-summary' }, scopeSummary(preview, true) || '未选择内容'),
+                preview.title ? h('div', { className: 'al-muted' }, `来源会话：${preview.title}`) : null,
+                ...(preview.warnings || []).map((warning, index) => h('div', {
+                  className: 'al-banner al-banner-warn', key: `warning-${index}`, style: { margin: '6px 0 0' },
+                }, warning)),
+                ...(preview.previews || []).slice(0, 4).map((turn) => h('div', { className: 'al-scope-turn', key: turn.turn },
+                  h('div', { className: 'al-scope-turn-title' }, `第 ${turn.turn} 轮`),
+                  h('div', { className: 'al-scope-turn-text' }, `用户：${turn.user || '（无）'}`),
+                  h('div', { className: 'al-scope-turn-text' }, `最终答复：${turn.final || '（无）'}`))),
+                (preview.previews?.length || 0) > 4
+                  ? h('div', { className: 'al-muted', style: { marginTop: '4px' } }, `另有 ${preview.previews.length - 4} 轮已选，未在此展开。`)
+                  : null,
+                preview.hasUsableContent === false
+                  ? h('div', { className: 'al-banner al-banner-warn', style: { margin: '6px 0 0' } }, '当前会话还没有可整理的成果内容，无法生成。')
+                  : null)
+              : null)
+
+      const outlineBlock = h('div', { className: 'al-outline' },
+        h('div', { className: 'al-row', style: { justifyContent: 'space-between', gap: '8px' } },
+          h('span', { className: 'al-scope-title' }, outline
+            ? `会话目录（共 ${outline.total} 轮${outline.completed < outline.total ? `，其中 ${outline.completed} 轮有完整答复` : ''}${outline.truncated ? `，显示最近 ${outline.turns.length} 轮` : ''}）`
+            : '会话目录'),
+          h('button', {
+            type: 'button', className: 'al-btn al-btn-ghost', disabled: !outline,
+            onClick: () => setShowOutline((value) => !value),
+          }, showOutline ? '收起' : '展开')),
+        outlineError ? h('div', { className: 'al-muted', style: { marginTop: '4px' } }, outlineError) : null,
+        showOutline && outline ? h('div', { className: 'al-outline-list' },
+          outline.turns.length ? outline.turns.map((turn) => {
+            const turnsMode = scopeValue === 'turns'
+            const checked = selectedTurns.includes(turn.turn)
+            return h('div', { className: 'al-outline-row', key: turn.turn },
+              turnsMode ? h('input', {
+                type: 'checkbox', className: 'al-skill-check', checked,
+                'aria-label': `选择第 ${turn.turn} 轮`,
+                onChange: (event) => toggleTurn(turn.turn, event.target.checked),
+              }) : null,
+              h('div', { className: 'al-outline-body' },
+                h('div', { className: 'al-outline-head' },
+                  h('span', null, `第 ${turn.turn} 轮`),
+                  turnsMode ? null : h('button', {
+                    type: 'button', className: 'al-btn al-btn-ghost',
+                    onClick: () => chooseOnlyTurn(turn.turn),
+                  }, '只选此轮')),
+                h('div', { className: 'al-outline-user' }, `用户：${turn.user || '（无）'}`),
+                h('div', { className: 'al-outline-final' }, `最终答复：${turn.final || '（无）'}`)))
+          }) : h('div', { className: 'al-muted' }, '当前会话还没有已完成的轮次。')
+        ) : null)
+
       return h('div', { className: 'al-modal al-modal-mid', role: 'dialog', 'aria-modal': true, 'aria-label': 'Skill 生成设置' },
         h('div', { className: 'al-modal-head' },
           h('div', null,
             h('h2', { className: 'al-modal-title' }, '制成 Skill'),
-            h('p', { className: 'al-modal-sub' }, '先描述要提炼什么、有什么限制，再生成 Skill 草稿。描述和限制只用于本次生成，不会原样写进 Skill 正文。')),
+            h('p', { className: 'al-modal-sub' }, '先确认取材轮次，再生成 Skill 草稿。取材预览会显示实际使用的轮次和内容摘要，避免把会话中的支线任务当成本场成果。')),
           h('button', { type: 'button', className: 'al-iconbtn', title: '关闭', onClick: closeModal }, h(Glyph, { name: 'close', size: 16 }))),
         current.errorMessage ? h('div', { className: 'al-banner al-banner-error' }, current.errorMessage) : null,
         h('label', { className: 'al-field' },
-          h('span', null, '提炼内容（可选）'),
+          h('span', null, '想提炼什么（主题）'),
           h('textarea', {
             className: 'al-textarea', style: { minHeight: '64px' }, maxLength: 400,
             placeholder: '例如：根据本会话中关于“季度复盘报告生成流程”的内容',
-            value: draft.focus || '', 'aria-label': '提炼内容',
-            onChange: (event) => setDraft({ focus: event.target.value }),
+            value: focusValue, 'aria-label': '想提炼什么',
+            onChange: (event) => updateFocus(event.target.value),
           }),
-          h('span', { className: 'al-muted' }, '用于限定取材范围；只从本会话的最终答复与用户消息中匹配，不读取内部推理过程。')),
+          h('span', { className: 'al-muted' }, '填写后会按主题在本地匹配已完成的轮次；留空则可使用“仅最近一轮”或“手动选择轮次”。不读取内部推理过程。')),
         h('label', { className: 'al-field' },
           h('span', null, '限制（可选）'),
           h('textarea', {
             className: 'al-textarea', style: { minHeight: '64px' }, maxLength: 800,
             placeholder: '例如：只提炼可复用步骤，不包含具体业务数字、姓名和临时文件路径',
-            value: draft.constraints || '', 'aria-label': '生成限制',
+            value: constraintsValue, 'aria-label': '生成限制',
             onChange: (event) => setDraft({ constraints: event.target.value }),
-          })),
+          }),
+          h('span', { className: 'al-muted' }, '只约束写法，不参与内容筛选。想限定主题，请填写上方“想提炼什么”，或直接选择轮次。')),
         h('div', { className: 'al-row', style: { alignItems: 'flex-start', gap: '12px' } },
           h('label', { className: 'al-field', style: { flex: 1, minWidth: '220px' } },
-            h('span', null, '参考范围'),
+            h('span', null, '取材方式'),
             h('select', {
-              className: 'al-select', value: draft.sourceScope || 'related', 'aria-label': '参考范围',
-              onChange: (event) => setDraft({ sourceScope: event.target.value }),
+              className: 'al-select', value: scopeValue, 'aria-label': '取材方式',
+              onChange: (event) => updateScope(event.target.value),
             },
-            h('option', { value: 'related' }, '本会话中与描述相关的内容'),
             h('option', { value: 'latest' }, '仅最近一轮'),
-            h('option', { value: 'turns' }, '指定轮次'))),
-          draft.sourceScope === 'turns' ? h('label', { className: 'al-field', style: { flex: 1, minWidth: '180px' } },
+            h('option', { value: 'related', disabled: !focusValue.trim() }, focusValue.trim() ? '按主题匹配本会话' : '按主题匹配（先填写主题）'),
+            h('option', { value: 'turns' }, '手动选择轮次'))),
+          scopeValue === 'turns' ? h('label', { className: 'al-field', style: { flex: 1, minWidth: '180px' } },
             h('span', null, '指定轮次'),
             h('input', {
-              className: 'al-input', placeholder: '例如：2,4-6', value: draft.turns || '', 'aria-label': '指定轮次',
+              className: 'al-input', placeholder: '例如：1-13 或 2,4-6', value: turnsValue, 'aria-label': '指定轮次',
               onChange: (event) => setDraft({ turns: event.target.value }),
             })) : null),
         h('div', { className: 'al-muted', style: { marginTop: '-2px' } }, scopeHint),
+        previewBlock,
+        outlineBlock,
+        preview?.warnings?.length ? h('label', { className: 'al-check' },
+          h('input', {
+            type: 'checkbox', checked: warningAcknowledged,
+            onChange: (event) => setWarningAcknowledged(event.target.checked),
+          }),
+          '我已核对取材轮次与上述提示，仍然生成') : null,
         h('label', { className: 'al-check' },
           h('input', {
             type: 'checkbox', checked: draft.strict !== false,
             onChange: (event) => setDraft({ strict: event.target.checked }),
           }),
-          '严格依据来源内容（会话未提及的步骤、依赖或事实不要自行补全，可标注“待确认”）'),
+          '严格依据所选来源内容（会话未提及的步骤、依赖或事实不要自行补全，可标注“待确认”）'),
         h('div', { className: 'al-banner', style: { marginTop: '12px' } },
-          '将调用受控模型生成 Skill 正文、核心作用与关键技能（输出上限 1800 tokens，格式异常时最多重试一次；信息过弱时再优化一次）；相关片段在本地匹配并截取，不额外调用模型。当前对话上下文不会增加消息。'),
+          '将调用受控模型生成 Skill 正文、核心作用与关键技能（输出上限 1800 tokens，格式异常时最多重试一次；信息过弱时再优化一次）；取材匹配和预览在本地完成，不额外调用模型。当前对话上下文不会增加消息。'),
         h('div', { className: 'al-row', style: { justifyContent: 'space-between', marginTop: '14px' } },
           h('button', { type: 'button', className: 'al-btn al-btn-ghost', onClick: back, disabled: Boolean(current.busy) }, '返回'),
-          h('button', { type: 'button', className: 'al-btn al-btn-primary', onClick: submit, disabled: Boolean(current.busy) }, '生成 Skill 草稿')))
+          h('button', {
+            type: 'button', className: 'al-btn al-btn-primary', onClick: submit,
+            disabled: Boolean(current.busy) || previewLoading || Boolean(previewError) || !preview || preview.hasUsableContent === false || (preview.warnings?.length && !warningAcknowledged),
+          }, current.busy ? '生成中…' : '生成 Skill 草稿')))
     }
 
     function SkillPickerModal({ modal }) {

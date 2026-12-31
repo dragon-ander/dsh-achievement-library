@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-achievement-library",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": false,
   "type": "module",
   "description": "DSH 成果库：自动分类、会话成果沉淀、Skill 选择与轻量按需检索。",
