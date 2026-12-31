@@ -91,6 +91,11 @@ window.__ModuleLoader__.load({
 .al-muted{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.55}
 .al-overlay{position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.42)}
 .al-modal{box-sizing:border-box;width:min(920px,100%);max-height:88vh;overflow:auto;border:1px solid var(--dsw-alias-border-l2);border-radius:16px;background:var(--dsw-alias-bg-overlay);background-color:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);box-shadow:0 24px 80px rgba(0,0,0,.35);padding:20px}
+.al-modal.al-modal-scrollable{display:flex;flex-direction:column;overflow:hidden;padding:0}
+.al-modal.al-modal-scrollable .al-modal-body{flex:1;min-height:0;overflow:auto;padding:20px}
+.al-modal.al-modal-scrollable .al-modal-actions{flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 20px;border-top:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}
+.al-modal-action-info{display:flex;flex-direction:column;gap:4px;flex:1;min-width:180px}
+.al-modal-action-info .al-check{margin-top:0}
 .al-modal-narrow{width:min(560px,100%)}
 .al-modal-mid{width:min(720px,100%)}
 .al-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:10px}
@@ -760,6 +765,12 @@ window.__ModuleLoader__.load({
         h(KeySkills, { skills: item.keySkills, max: 5, label: '关键技能' }),
         scope ? h('div', { className: 'al-scope-note' }, scope) : null)
 
+      const notice = feedback || (modal.duplicate
+        ? '相同内容已在成果库中，未重复创建。'
+        : (modal.justCreated && item.status === 'draft'
+          ? '已保存为草稿。检查无误后点击“标记已验证”，它才会进入新会话的可检索清单。'
+          : ''))
+
       const actions = editing ? h('div', { className: 'al-row', style: { marginTop: '12px' } },
         h('button', { type: 'button', className: 'al-btn al-btn-primary', onClick: saveEdit, disabled: pending || !draft.content.trim() }, pending ? '保存中…' : '保存修改'),
         h('button', { type: 'button', className: 'al-btn', onClick: () => { setEditing(false); setDraft(EmptyDraft(item)) }, disabled: pending }, '取消编辑'))
@@ -835,17 +846,12 @@ window.__ModuleLoader__.load({
           titleBlock || h('div', null, h('h2', { className: 'al-modal-title' }, '编辑成果')),
           h('button', { type: 'button', className: 'al-iconbtn', title: '关闭', onClick: closeModal }, h(Glyph, { name: 'close', size: 16 }))),
         current.errorMessage ? h('div', { className: 'al-banner al-banner-error' }, current.errorMessage) : null,
+        notice ? h('div', { className: 'al-banner', style: { margin: '8px 0' } }, notice) : null,
         meta,
         scopeRow,
         body,
         h('div', { className: 'al-divider' }),
-        actions,
-        feedback ? h('div', { className: 'al-banner', style: { marginTop: '12px' } }, feedback) : null,
-        modal.duplicate
-          ? h('div', { className: 'al-banner', style: { marginTop: '12px' } }, '相同内容已在成果库中，未重复创建。')
-          : modal.justCreated && item.status === 'draft'
-            ? h('div', { className: 'al-banner', style: { marginTop: '12px' } }, '已保存为草稿。检查无误后点击“标记已验证”，它才会进入新会话的可检索清单。')
-            : null)
+        actions)
     }
 
     function MenuModal({ modal }) {
@@ -994,6 +1000,11 @@ window.__ModuleLoader__.load({
         : scopeValue === 'latest'
           ? '只参考最近一轮已完成的最终答复；它不代表整场会话的主题。'
           : '用本地关键词在已完成的轮次中匹配，最多 4 轮，不额外调用模型。'
+      let blockedReason = ''
+      if (previewLoading) blockedReason = '正在计算取材范围…'
+      else if (previewError) blockedReason = '请先修正上方的取材设置。'
+      else if (!preview || preview.hasUsableContent === false) blockedReason = '当前没有可整理的成果内容。'
+      else if (preview.warnings?.length && !warningAcknowledged) blockedReason = '请先核对取材提示并勾选确认。'
 
       const previewBlock = h('div', { className: 'al-scope-preview' },
         h('div', { className: 'al-scope-title' }, '取材预览'),
@@ -1052,7 +1063,8 @@ window.__ModuleLoader__.load({
           }) : h('div', { className: 'al-muted' }, '当前会话还没有已完成的轮次。')
         ) : null)
 
-      return h('div', { className: 'al-modal al-modal-mid', role: 'dialog', 'aria-modal': true, 'aria-label': 'Skill 生成设置' },
+      return h('div', { className: 'al-modal al-modal-mid al-modal-scrollable', role: 'dialog', 'aria-modal': true, 'aria-label': 'Skill 生成设置' },
+        h('div', { className: 'al-modal-body' },
         h('div', { className: 'al-modal-head' },
           h('div', null,
             h('h2', { className: 'al-modal-title' }, '制成 Skill'),
@@ -1096,12 +1108,6 @@ window.__ModuleLoader__.load({
         h('div', { className: 'al-muted', style: { marginTop: '-2px' } }, scopeHint),
         previewBlock,
         outlineBlock,
-        preview?.warnings?.length ? h('label', { className: 'al-check' },
-          h('input', {
-            type: 'checkbox', checked: warningAcknowledged,
-            onChange: (event) => setWarningAcknowledged(event.target.checked),
-          }),
-          '我已核对取材轮次与上述提示，仍然生成') : null,
         h('label', { className: 'al-check' },
           h('input', {
             type: 'checkbox', checked: draft.strict !== false,
@@ -1109,13 +1115,22 @@ window.__ModuleLoader__.load({
           }),
           '严格依据所选来源内容（会话未提及的步骤、依赖或事实不要自行补全，可标注“待确认”）'),
         h('div', { className: 'al-banner', style: { marginTop: '12px' } },
-          '将调用受控模型生成 Skill 正文、核心作用与关键技能（输出上限 1800 tokens，格式异常时最多重试一次；信息过弱时再优化一次）；取材匹配和预览在本地完成，不额外调用模型。当前对话上下文不会增加消息。'),
-        h('div', { className: 'al-row', style: { justifyContent: 'space-between', marginTop: '14px' } },
-          h('button', { type: 'button', className: 'al-btn al-btn-ghost', onClick: back, disabled: Boolean(current.busy) }, '返回'),
-          h('button', {
-            type: 'button', className: 'al-btn al-btn-primary', onClick: submit,
-            disabled: Boolean(current.busy) || previewLoading || Boolean(previewError) || !preview || preview.hasUsableContent === false || (preview.warnings?.length && !warningAcknowledged),
-          }, current.busy ? '生成中…' : '生成 Skill 草稿')))
+          '将调用受控模型生成 Skill 正文、核心作用与关键技能（输出上限 1800 tokens，格式异常时最多重试一次；信息过弱时再优化一次）；取材匹配和预览在本地完成，不额外调用模型。当前对话上下文不会增加消息。')),
+        h('div', { className: 'al-modal-actions' },
+          h('div', { className: 'al-modal-action-info', 'aria-live': 'polite' },
+            preview?.warnings?.length ? h('label', { className: 'al-check' },
+              h('input', {
+                type: 'checkbox', checked: warningAcknowledged,
+                onChange: (event) => setWarningAcknowledged(event.target.checked),
+              }),
+              `我已核对取材提示（${preview.warnings.length}），仍然生成`) : null,
+            blockedReason ? h('div', { className: 'al-scope-note' }, blockedReason) : null),
+          h('div', { className: 'al-row' },
+            h('button', { type: 'button', className: 'al-btn al-btn-ghost', onClick: back, disabled: Boolean(current.busy) }, '返回'),
+            h('button', {
+              type: 'button', className: 'al-btn al-btn-primary', onClick: submit,
+              disabled: Boolean(current.busy) || previewLoading || Boolean(previewError) || !preview || preview.hasUsableContent === false || (preview.warnings?.length && !warningAcknowledged),
+            }, current.busy ? '生成中…' : '生成 Skill 草稿'))))
     }
 
     function SkillPickerModal({ modal }) {
