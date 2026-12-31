@@ -151,7 +151,8 @@ test('local fallback names describe the outcome instead of copying short user fr
   const skill = localSkill(formula)
   assert.match(skill.title, /公式乱码修复/)
   assert.notEqual(skill.title, '有乱码')
-  assert.match(skill.summary, /^公式乱码修复：/)
+  assert.match(skill.summary, /^所有公式改成纯 Unicode 文本/)
+  assert.doesNotMatch(skill.summary, /^公式乱码修复：/)
   assert.doesNotMatch(skill.summary, /^确实是/)
 
   const sectionHeadings = buildSkillExcerpt({
@@ -216,6 +217,7 @@ test('model refinement is bounded and falls back locally on failure', async () =
         const payload = {
           title: '自动化周报流程', summary: '收集数据后生成周报并发送确认',
           category: 'workflow', tags: ['周报', '自动化'], whenToUse: '每周整理数据并产出周报时',
+          keySkills: ['数据汇总', '周报生成', '结果校验'],
           content: '# 自动化周报流程\n\n## 适用场景\n每周汇总数据。\n\n## 步骤\n1. 收集数据。\n2. 生成报表。\n3. 检查并发送。\n\n## 验证\n核对数据完整性。',
         }
         yield { type: 'text-delta', text: JSON.stringify(payload) }
@@ -230,6 +232,7 @@ test('model refinement is bounded and falls back locally on failure', async () =
   assert.equal(refined.category, 'workflow')
   assert.ok(refined.tags.includes('周报'))
   assert.match(refined.content, /## 步骤/)
+  assert.deepEqual(refined.keySkills, ['数据汇总', '周报生成', '结果校验'])
 
   const failingLlm = {
     stream() {
@@ -266,6 +269,7 @@ test('Skill prompt carries focus, constraints, strictness and scoped turns', asy
         const payload = {
           title: '季度复盘流程', summary: '按步骤完成季度复盘', category: 'workflow',
           tags: ['季度', '复盘'], whenToUse: '季度结束时',
+          keySkills: ['数据汇总', '复盘分析', 'PPT 输出'],
           content: '# 季度复盘流程\n\n## 适用场景\n季度结束时。\n\n## 步骤\n1. 收集数据。\n2. 核对并生成 PPT。',
         }
         yield { type: 'text-delta', text: JSON.stringify(payload) }
@@ -280,6 +284,7 @@ test('Skill prompt carries focus, constraints, strictness and scoped turns', asy
   assert.match(prompt, /不要包含具体业务数字/)
   assert.match(prompt, /严格依据/)
   assert.match(prompt, /第 1 轮/)
+  assert.match(prompt, /keySkills/)
 })
 
 test('model output is retried on invalid JSON and weak names are refined', async () => {
@@ -296,6 +301,7 @@ test('model output is retried on invalid JSON and weak names are refined', async
   const validWeak = {
     title: '有乱码', summary: '确实是公式乱码，已修正。', category: 'docs', tags: ['公式'],
     whenToUse: '遇到 Word 公式乱码时',
+    keySkills: ['公式显示修复', 'LaTeX 转 Unicode'],
     content: '# 修复公式乱码\n\n## 步骤\n1. 把 LaTeX 公式改为 Unicode 文本。\n2. 重新打开文档检查显示。\n\n## 注意\n公式必须可读。',
   }
   const llm = {
@@ -303,8 +309,14 @@ test('model output is retried on invalid JSON and weak names are refined', async
       calls.push(options)
       const prompt = options.messages[0].content[0].text
       return (async function* () {
-        if (prompt.includes('重新起名称')) {
-          yield { type: 'text-delta', text: JSON.stringify({ title: '公式乱码修复', summary: '修复 Word 公式乱码，并输出可读的 Unicode 文本。' }) }
+        if (prompt.includes('重写名称')) {
+          yield {
+            type: 'text-delta',
+            text: JSON.stringify({
+              title: '公式乱码修复', summary: '修复 Word 公式乱码，并输出可读的 Unicode 文本。',
+              keySkills: ['公式显示修复', 'LaTeX 转 Unicode', 'Word/WPS 排版导出'],
+            }),
+          }
           yield { type: 'usage', usage: { inputTokens: 50, outputTokens: 20, totalTokens: 70 } }
         } else if (!prompt.includes('重要修正')) {
           // Raw unescaped LaTeX commands such as \sqrt are not valid JSON escapes.
@@ -322,10 +334,56 @@ test('model output is retried on invalid JSON and weak names are refined', async
   assert.equal(result.generator, 'model')
   assert.equal(result.title, '公式乱码修复')
   assert.match(result.summary, /^修复 Word 公式乱码/)
+  assert.deepEqual(result.keySkills, ['公式显示修复', 'LaTeX 转 Unicode', 'Word/WPS 排版导出'])
   assert.equal(result.usage.totalTokens, 360)
   assert.match(result.generationNote, /格式重试/)
-  assert.match(result.generationNote, /标题摘要已优化/)
+  assert.match(result.generationNote, /名称与能力信息已优化/)
   assert.equal(calls.length, 3)
+})
+
+test('model output without key skills gets one focused metadata refinement', async () => {
+  const excerpt = buildSkillExcerpt({
+    events: [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: '写一个自动化周报流程' } },
+      { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: '# 周报流程\n1. 收集数据\n2. 生成报表\n3. 发送确认' } } },
+    ],
+  })
+  const prompts = []
+  const llm = {
+    stream(options) {
+      prompts.push(options.messages[0].content[0].text)
+      return (async function* () {
+        if (prompts.length === 1) {
+          const payload = {
+            title: '自动化周报流程', summary: '收集数据后生成周报并发送确认', category: 'workflow',
+            tags: ['周报', '自动化'], whenToUse: '每周整理数据并产出周报时',
+            content: '# 自动化周报流程\n\n## 适用场景\n每周汇总数据。\n\n## 步骤\n1. 收集数据。\n2. 生成报表。\n3. 检查并发送。',
+          }
+          yield { type: 'text-delta', text: JSON.stringify(payload) }
+          yield { type: 'usage', usage: { inputTokens: 60, outputTokens: 40, totalTokens: 100 } }
+        } else {
+          yield {
+            type: 'text-delta',
+            text: JSON.stringify({
+              title: '自动化周报流程', summary: '每周自动汇总数据并生成可直接发送的周报。',
+              keySkills: ['数据汇总', '周报生成', '结果校验'],
+            }),
+          }
+          yield { type: 'usage', usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 } }
+        }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const result = await generateArtifact({ kind: 'skill', excerpt, llm, model: { provider: 'test', model: 'stub' } })
+  assert.equal(result.generator, 'model')
+  assert.deepEqual(result.keySkills, ['数据汇总', '周报生成', '结果校验'])
+  assert.equal(result.usage.totalTokens, 130)
+  assert.equal(prompts.length, 2)
+  assert.match(prompts[1], /重写名称/)
+  assert.match(prompts[1], /当前关键技能/)
+  assert.match(result.generationNote, /名称与能力信息已优化/)
 })
 
 test('library store versions, verifies, searches and persists selections', async () => {
@@ -335,11 +393,13 @@ test('library store versions, verifies, searches and persists selections', async
     const store = await new LibraryStore(root, { now: () => new Date(Date.UTC(2026, 11, 30, 12, 0, clock++)).toISOString() }).init()
     const note = await store.create({
       kind: 'note', title: '季度复盘', summary: '整理季度销售数据并生成复盘报告',
+      keySkills: ['销售数据汇总', '趋势判断'],
       content: '## 结论\n本季度销售额增长 12%。', category: 'data', tags: ['数据'],
       sourceSessionId: 'session-a', sourceTitle: '季度复盘会话', generator: 'extractive',
       usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, workspace: 'C:\\work-a',
     })
     assert.equal(note.version, 1)
+    assert.deepEqual(note.keySkills, ['销售数据汇总', '趋势判断'])
     assert.equal(note.status, 'draft')
     assert.equal(store.hasVerified('C:\\work-a'), false)
     assert.equal(store.search('销售', { workspace: 'C:\\work-a' }).length, 0)
@@ -432,6 +492,7 @@ test('service generates a scoped Skill and persists its generation requirements'
           const payload = {
             title: '自动化周报流程', summary: '收集数据后生成周报并发送确认', category: 'workflow',
             tags: ['周报', '自动化'], whenToUse: '每周整理数据并产出周报时',
+            keySkills: ['数据汇总', '周报生成', '结果校验'],
             content: '# 自动化周报流程\n\n## 适用场景\n每周汇总数据。\n\n## 步骤\n1. 收集数据。\n2. 生成报表。\n3. 检查并发送。\n\n## 验证\n核对数据完整性。',
           }
           yield { type: 'text-delta', text: JSON.stringify(payload) }
@@ -459,6 +520,7 @@ test('service generates a scoped Skill and persists its generation requirements'
     assert.deepEqual(result.item.requirements.usedTurns, [1])
     assert.equal(result.item.requirements.strict, true)
     assert.equal(result.item.usage.totalTokens, 250)
+    assert.deepEqual(result.item.keySkills, ['数据汇总', '周报生成', '结果校验'])
     assert.match(captured.messages[0].content[0].text, /只提炼步骤/)
     assert.equal(store.snapshot().items.length, 1)
 
@@ -493,16 +555,20 @@ test('service reuses duplicate outcomes and refreshes metadata with accumulated 
         const prompt = options.messages[0].content[0].text
         prompts.push(prompt)
         return (async function* () {
-          if (prompt.includes('重新起名称')) {
+          if (prompt.includes('重写名称')) {
             yield {
               type: 'text-delta',
-              text: JSON.stringify({ title: '周报自动化生成', summary: '自动整理每周数据并生成周报，减少重复整理工作。' }),
+              text: JSON.stringify({
+                title: '周报自动化生成', summary: '自动整理每周数据并生成周报，减少重复整理工作。',
+                keySkills: ['周报生成', '数据汇总', '结果校验'],
+              }),
             }
             yield { type: 'usage', usage: { inputTokens: 24, outputTokens: 16, totalTokens: 40 } }
           } else {
             const payload = {
               title: '自动化周报流程', summary: '收集数据后生成周报并发送确认', category: 'workflow',
               tags: ['周报', '自动化'], whenToUse: '每周整理数据并产出周报时',
+              keySkills: ['数据汇总', '周报生成', '结果校验'],
               content: '# 自动化周报流程\n\n## 适用场景\n每周汇总数据。\n\n## 步骤\n1. 收集数据。\n2. 生成报表。\n3. 检查并发送。',
             }
             yield { type: 'text-delta', text: JSON.stringify(payload) }
@@ -536,16 +602,17 @@ test('service reuses duplicate outcomes and refreshes metadata with accumulated 
     const renamed = await service.renameItem(first.item.id)
     assert.equal(renamed.item.title, '周报自动化生成')
     assert.match(renamed.item.summary, /自动整理每周数据/)
+    assert.deepEqual(renamed.item.keySkills, ['周报生成', '数据汇总', '结果校验'])
     assert.equal(renamed.usage.totalTokens, 40)
     assert.equal(renamed.item.usage.inputTokens, 224)
     assert.equal(renamed.item.usage.outputTokens, 66)
     assert.equal(renamed.item.usage.totalTokens, 290)
     assert.equal(renamed.item.version, 2)
     assert.equal(renamed.item.versions.at(-1).note, 'metadata refresh')
-    assert.match(renamed.item.generationNote, /重命名/)
+    assert.match(renamed.item.generationNote, /优化/)
     assert.equal(store.snapshot().items.length, 1)
     assert.equal(store.getItem(first.item.id).title, '周报自动化生成')
-    assert.match(prompts.at(-1), /重新起名称/)
+    assert.match(prompts.at(-1), /重写名称/)
     assert.equal(prompts.length, 3)
   } finally {
     await rm(root, { recursive: true, force: true })
@@ -595,7 +662,10 @@ test('smart rename reopens the source session model for older local drafts', asy
         return (async function* () {
           yield {
             type: 'text-delta',
-            text: JSON.stringify({ title: '公式乱码修复', summary: '修复 Word 公式乱码，并输出可读的 Unicode 文本。' }),
+            text: JSON.stringify({
+              title: '公式乱码修复', summary: '修复 Word 公式乱码，并输出可读的 Unicode 文本。',
+              keySkills: ['公式显示修复', 'LaTeX 转 Unicode'],
+            }),
           }
           yield { type: 'usage', usage: { inputTokens: 24, outputTokens: 16, totalTokens: 40 } }
           yield { type: 'finish', reason: { kind: 'stop' } }
@@ -634,13 +704,118 @@ test('smart rename reopens the source session model for older local drafts', asy
     const renamed = await service.renameItem(draft.id)
     assert.equal(captured.provider, 'test')
     assert.equal(captured.model, 'stub')
-    assert.match(captured.messages[0].content[0].text, /重新起名称/)
+    assert.match(captured.messages[0].content[0].text, /重写名称/)
     assert.equal(renamed.item.title, '公式乱码修复')
     assert.match(renamed.item.summary, /修复 Word 公式乱码/)
+    assert.deepEqual(renamed.item.keySkills, ['公式显示修复', 'LaTeX 转 Unicode'])
     assert.equal(renamed.item.version, 2)
     assert.equal(renamed.item.usage.totalTokens, 40)
     assert.equal(renamed.item.generator, 'extractive')
-    assert.match(renamed.item.generationNote, /重命名/)
+    assert.match(renamed.item.generationNote, /优化/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('legacy local skills are migrated once with clear purpose and key skills', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'achievement-migration-test-'))
+  try {
+    const store = await new LibraryStore(root).init()
+    const oldSkillContent = (title, outcome) => [
+      `# ${title}`,
+      '',
+      '## 适用场景',
+      `当任务需要复用「${title}」的做法、结构或交付格式时使用。`,
+      '',
+      '## 前置条件',
+      '- 使用工具：pwsh、apply_patch、present',
+      '- 涉及文件：大学物理B截屏题目整理与解析.docx、水中氟化物测定实验报告_详细版.docx',
+      '',
+      '## 操作步骤',
+      '1. 明确当前任务的目标、输入资料与约束，确认它们与来源成果一致或需要哪些调整。',
+      '2. 参考以下来源成果，抽取可复用的步骤、结构或关键判断：',
+      '',
+      outcome,
+      '',
+      '3. 将一次性路径、名称和临时假设替换为当前任务的实际值。',
+      '4. 按当前任务的要求重新核对输出，必要时补充证据与验证。',
+      '',
+      '## 验证',
+      '- 输出是否满足当前任务的全部要求。',
+      '',
+      '## 注意',
+      '- 这是从单次会话本地抽取的 Skill 草稿，未经模型精炼，也未实测。',
+    ].join('\n')
+    const formulaOutcome = [
+      '确实是公式里的 LaTeX 标记没有被预览器渲染，显示成了源码。已修正：',
+      '',
+      '- **所有公式改成纯 Unicode 文本**，例如 v = dx/dt = 10t − 3',
+      '- 去掉了行尾硬换行、把选项整理成了列表',
+      '- 重新生成了可直接用 **Word / WPS** 打开排版的版本',
+      '- 题目、答案和解析内容没有改动',
+    ].join('\n')
+    const dataOutcome = [
+      '已按 **E样＝296 mV** 更正原始数据，并重新计算、更新两份 Word 实验报告。',
+      '评价相应改为：**1.13 mg/L＜10 mg/L，氟化物指标达到 GB 8978 一级排放标准要求**。',
+    ].join('\n')
+
+    const formula = await store.create({
+      kind: 'skill', title: '有乱码',
+      summary: '确实是公式里的 LaTeX 标记没有被预览器渲染。已修正：所有公式改成纯 Unicode 文本…',
+      content: oldSkillContent('有乱码', formulaOutcome), category: 'other',
+      tags: ['研究', '文档', 'Markdown'], whenToUse: '当任务需要复用「有乱码」的做法或步骤时',
+      sourceSessionId: 'old-formula', sourceTitle: '油猴自动完成课程与题库获取',
+      generator: 'extractive', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    })
+    const data = await store.create({
+      kind: 'skill', title: 'E样为296',
+      summary: '已按 E样＝296 mV 更正原始数据，并重新计算、更新两份 Word。',
+      content: oldSkillContent('E样为296', dataOutcome), category: 'other',
+      tags: ['报告', '数据'], whenToUse: '当任务需要复用「E样为296」的做法或步骤时',
+      sourceSessionId: 'old-data', sourceTitle: '根据图片完成五六部分并输出Word',
+      generator: 'extractive', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    })
+
+    const service = new LibraryService({
+      ctx: { get: () => undefined }, store, ready: Promise.resolve(store), autoMigrate: true,
+    })
+    const migrated = await service.snapshot()
+    const formulaItem = migrated.items.find((item) => item.id === formula.id)
+    const dataItem = migrated.items.find((item) => item.id === data.id)
+    assert.equal(formulaItem.title, 'Word 文档乱码修复')
+    assert.match(formulaItem.summary, /Unicode/)
+    assert.match(formulaItem.summary, /题目、答案和解析内容没有改动/)
+    assert.deepEqual(formulaItem.keySkills, ['LaTeX 转 Unicode', 'Word/WPS 排版导出', '公式显示修复', '换行与列表整理', '原内容保持不变'])
+    assert.equal(formulaItem.version, 2)
+    assert.match(formulaItem.content, /^# Word 文档乱码修复/)
+    assert.match(formulaItem.whenToUse, /Word 文档乱码修复/)
+    assert.equal(formulaItem.versions[0].title, '有乱码')
+    assert.equal(formulaItem.versions.at(-1).note, 'metadata migration')
+    assert.match(formulaItem.generationNote, /旧版本地草稿已自动回填/)
+
+    assert.equal(dataItem.title, 'E 样数据校正')
+    assert.match(dataItem.summary, /E样＝296 mV/)
+    assert.doesNotMatch(dataItem.summary, /\\frac/)
+    assert.deepEqual(dataItem.keySkills, ['数据更正', 'Word 报告更新', '数值重算', '浓度换算', '排放标准判定'])
+    assert.equal(dataItem.version, 2)
+    assert.match(dataItem.content, /^# E 样数据校正/)
+    assert.equal(dataItem.versions[0].title, 'E样为296')
+
+    const again = await service.snapshot()
+    assert.equal(again.items.find((item) => item.id === formula.id).version, 2)
+    assert.equal(again.items.find((item) => item.id === data.id).version, 2)
+
+    // Simulate a card left by an earlier backfill whose summary repeated its title.
+    await store.update(formula.id, { summary: `Word 文档乱码修复：${formulaItem.summary}` }, 'test setup')
+    const repairService = new LibraryService({
+      ctx: { get: () => undefined }, store, ready: Promise.resolve(store), autoMigrate: true,
+    })
+    const repaired = await repairService.snapshot()
+    const repairedFormula = repaired.items.find((item) => item.id === formula.id)
+    assert.equal(repairedFormula.summary, formulaItem.summary)
+    assert.equal(repairedFormula.versions.at(-1).note, 'metadata cleanup')
+    assert.equal((repairedFormula.generationNote.match(/旧版本地草稿已自动回填/g) || []).length, 1)
+    assert.equal((await repairService.snapshot()).items.find((item) => item.id === formula.id).version, repairedFormula.version)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -687,6 +862,7 @@ test('library tool returns compact search results and full content on get', asyn
     const store = await new LibraryStore(root).init()
     const created = await store.create({
       kind: 'note', title: '客户跟进方法', summary: '每周五整理重点客户并准备下一步跟进',
+      keySkills: ['客户分层', '跟进节奏', '下一步动作'],
       content: '## 方法\n每周五检查客户清单并列出三个下一步动作。', category: 'workflow', tags: ['客户', '跟进'],
       workspace: 'C:\\work', scope: 'global',
     })
@@ -700,11 +876,15 @@ test('library tool returns compact search results and full content on get', asyn
     assert.equal(found.hits.length, 1)
     const searchText = tool.output.render({}, found)[0].text
     assert.match(searchText, /客户跟进方法/)
+    assert.match(searchText, /关键技能：客户分层、跟进节奏、下一步动作/)
     assert.ok(searchText.length < 600, 'search results stay compact')
     const got = await tool.execute({ action: 'get', id: created.id }, { agent: { id: 'session-x' } })
     assert.match(got.item.content, /下一步动作/)
+    assert.deepEqual(got.item.keySkills, ['客户分层', '跟进节奏', '下一步动作'])
     const getText = tool.output.render({}, got)[0].text
     assert.match(getText, /每周五检查客户清单/)
+    assert.match(getText, /核心作用：每周五整理重点客户/)
+    assert.match(getText, /关键技能：客户分层、跟进节奏、下一步动作/)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

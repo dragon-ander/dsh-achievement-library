@@ -54,7 +54,15 @@ window.__ModuleLoader__.load({
 .al-card{display:flex;flex-direction:column;gap:7px;text-align:left;padding:14px;border:1px solid var(--dsw-alias-border-l1);border-radius:14px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer;min-width:0}
 .al-card:hover{border-color:var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2)}
 .al-card-title{font-size:14px;font-weight:620;line-height:1.4;overflow-wrap:anywhere}
-.al-card-summary{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.al-card-purpose{display:flex;flex-direction:column;gap:3px;min-width:0}
+.al-card-purpose-label{font-size:10px;font-weight:600;line-height:1.4;letter-spacing:.02em;color:var(--dsw-alias-label-secondary)}
+.al-card-summary{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-primary);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.al-key-skills{display:flex;flex-wrap:wrap;gap:4px;align-items:center;min-width:0}
+.al-key-label{font-size:10px;font-weight:600;line-height:1.5;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.al-key-chip{display:inline-flex;padding:1px 7px;border-radius:999px;border:1px solid var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary);font-size:10px;line-height:1.6;white-space:nowrap}
+.al-purpose-box{display:flex;flex-direction:column;gap:8px;padding:11px 12px;margin:6px 0 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}
+.al-purpose-head{font-size:11px;font-weight:600;line-height:1.4;color:var(--dsw-alias-label-secondary)}
+.al-purpose-text{font-size:13px;line-height:1.65;color:var(--dsw-alias-label-primary)}
 .al-card-meta{display:flex;gap:8px;flex-wrap:wrap;align-items:center;color:var(--dsw-alias-label-secondary);font-size:10.5px;line-height:1.4;margin-top:2px}
 .al-badge{display:inline-flex;align-items:center;gap:3px;padding:1px 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);font-size:10px;line-height:1.6;white-space:nowrap;max-width:100%}
 .al-badge-verified{color:var(--dsw-alias-state-success-primary);border-color:var(--dsw-alias-state-success-primary)}
@@ -279,14 +287,14 @@ window.__ModuleLoader__.load({
         return false
       }
     }
-    async function renameArtifact(id) {
+    async function optimizeArtifact(id) {
       try {
         await apiPost({ action: 'rename', id })
         await refreshLibrary()
         updateUi({ errorMessage: null })
         return true
       } catch (error) {
-        updateUi({ errorMessage: error?.message || '智能重命名失败。' })
+        updateUi({ errorMessage: error?.message || '智能优化失败。' })
         return false
       }
     }
@@ -374,6 +382,13 @@ window.__ModuleLoader__.load({
         ...tags.slice(0, max).map((tag, index) => h('span', { className: 'al-tag', key: `${tag}-${index}` }, tag)))
     }
 
+    function KeySkills({ skills, max = 5, label = '' }) {
+      if (!Array.isArray(skills) || !skills.length) return null
+      return h('div', { className: 'al-key-skills' },
+        label ? h('span', { className: 'al-key-label' }, label) : null,
+        ...skills.slice(0, max).map((skill, index) => h('span', { className: 'al-key-chip', key: `${skill}-${index}` }, skill)))
+    }
+
     function ComposerActions(props) {
       const current = useStore()
       const sessionId = props?.sessionId
@@ -444,8 +459,12 @@ window.__ModuleLoader__.load({
         h(Badge, { tone: item.status }, statusLabel(item.status)),
         h(Badge, null, categories.find((category) => category.id === item.category)?.label || categoryLabel(null, item.category))),
       h('div', { className: 'al-card-title' }, item.title),
-      h('div', { className: 'al-card-summary' }, item.summary || '（暂无摘要）'),
-      item.tags?.length ? h(Tags, { tags: item.tags, max: 4 }) : null,
+      h('div', { className: 'al-card-purpose' },
+        h('span', { className: 'al-card-purpose-label' }, item.kind === 'skill' ? '核心作用' : '内容概要'),
+        h('div', { className: 'al-card-summary' }, item.summary || '（暂无说明）')),
+      item.keySkills?.length
+        ? h(KeySkills, { skills: item.keySkills, max: 5, label: '关键技能' })
+        : item.tags?.length ? h(Tags, { tags: item.tags, max: 4 }) : null,
       h('div', { className: 'al-card-meta' },
         h('span', null, `v${item.version}`),
         h('span', null, generatorLabel(item.generator)),
@@ -472,7 +491,7 @@ window.__ModuleLoader__.load({
           if (status === 'active' && item.status === 'deprecated') return false
           if (status !== 'all' && status !== 'active' && item.status !== status) return false
           if (!q) return true
-          const haystack = `${item.title}\n${item.summary}\n${(item.tags || []).join(' ')}\n${item.content}`.toLowerCase()
+          const haystack = `${item.title}\n${item.summary}\n${(item.keySkills || []).join(' ')}\n${(item.tags || []).join(' ')}\n${item.content}`.toLowerCase()
           return haystack.includes(q)
         })
       }, [items, kind, category, status, query])
@@ -482,7 +501,7 @@ window.__ModuleLoader__.load({
       const header = h('div', { className: 'al-head' },
         h('div', null,
           h('h1', { className: 'al-title' }, h(Glyph, { name: 'book', size: 22 }), '成果库'),
-          h('p', { className: 'al-subtitle' }, '自动分类、版本化保存会话成果。草稿不会进入新会话；只有“已验证”的成果可通过轻量检索被使用。在对话输入区的「成果库」菜单中可将当前会话加入成果库或制作 Skill。')),
+          h('p', { className: 'al-subtitle' }, '自动分类、版本化保存会话成果。每张卡片突出「核心作用」与「关键技能」。草稿不会进入新会话；只有“已验证”的成果可通过轻量检索被使用。在对话输入区的「成果库」菜单中可将当前会话加入成果库或制作 Skill。')),
         h('div', { className: 'al-row' },
           h('button', { type: 'button', className: 'al-btn', onClick: () => refreshLibrary(), disabled: current.loading },
             h(Glyph, { name: 'refresh', size: 14 }), current.loading ? '刷新中…' : '刷新'),
@@ -503,7 +522,7 @@ window.__ModuleLoader__.load({
             h('span', { style: { position: 'relative', display: 'inline-flex', alignItems: 'center', flex: 1, width: '100%' } },
               h('span', { style: { position: 'absolute', left: '8px', color: 'var(--dsw-alias-label-secondary)', display: 'inline-flex' } }, h(Glyph, { name: 'search', size: 14 })),
               h('input', {
-                className: 'al-input al-search', style: { paddingLeft: '28px' }, placeholder: '搜索标题、摘要、标签或正文…',
+                className: 'al-input al-search', style: { paddingLeft: '28px' }, placeholder: '搜索标题、核心作用、关键技能、标签或正文…',
                 value: query, onChange: (event) => setQuery(event.target.value), 'aria-label': '搜索成果',
               })))),
         h('div', { className: 'al-filter-row' },
@@ -559,6 +578,7 @@ window.__ModuleLoader__.load({
     function EmptyDraft(item) {
       return {
         title: item?.title || '', summary: item?.summary || '', whenToUse: item?.whenToUse || '',
+        keySkills: (item?.keySkills || []).join(', '),
         content: item?.content || '', category: item?.category || 'other', tags: (item?.tags || []).join(', '),
       }
     }
@@ -569,7 +589,8 @@ window.__ModuleLoader__.load({
       const [editing, setEditing] = useState(false)
       const [draft, setDraft] = useState(() => EmptyDraft(item))
       const [pending, setPending] = useState(false)
-      const [renaming, setRenaming] = useState(false)
+      const [optimizing, setOptimizing] = useState(false)
+      const [feedback, setFeedback] = useState('')
       const [confirmDelete, setConfirmDelete] = useState(false)
       const [showVersions, setShowVersions] = useState(false)
 
@@ -602,9 +623,10 @@ window.__ModuleLoader__.load({
         try {
           const ok = await updateArtifact(item.id, {
             title: draft.title, summary: draft.summary, whenToUse: draft.whenToUse, content: draft.content,
+            keySkills: draft.keySkills.split(/[,，]/).map((skill) => skill.trim()).filter(Boolean),
             category: draft.category, tags: draft.tags.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean),
           }, 'manual edit')
-          if (ok) setEditing(false)
+          if (ok) { setEditing(false); setFeedback('') }
         } finally { setPending(false) }
       }
       const remove = async () => {
@@ -614,12 +636,14 @@ window.__ModuleLoader__.load({
           if (ok) updateUi({ modal: null })
         } finally { setPending(false) }
       }
-      const smartRename = async () => {
-        setRenaming(true)
+      const smartOptimize = async () => {
+        setOptimizing(true)
+        setFeedback('')
         try {
-          await renameArtifact(item.id)
+          const ok = await optimizeArtifact(item.id)
+          if (ok) setFeedback('已更新标题、核心作用与关键技能；旧版本已保留。')
         } finally {
-          setRenaming(false)
+          setOptimizing(false)
         }
       }
       const openSource = async () => {
@@ -644,15 +668,20 @@ window.__ModuleLoader__.load({
         h(Badge, { tone: item.status }, statusLabel(item.status)),
         ...(item.tags || []).map((tag, index) => h('span', { className: 'al-tag', key: `${tag}-${index}` }, tag)))
 
+      const purposeBox = h('div', { className: 'al-purpose-box' },
+        h('div', { className: 'al-purpose-head' }, item.kind === 'skill' ? '核心作用' : '内容概要'),
+        h('div', { className: 'al-purpose-text' }, item.summary || '（暂无说明）'),
+        h(KeySkills, { skills: item.keySkills, max: 5, label: '关键技能' }))
+
       const actions = editing ? h('div', { className: 'al-row', style: { marginTop: '12px' } },
         h('button', { type: 'button', className: 'al-btn al-btn-primary', onClick: saveEdit, disabled: pending || !draft.content.trim() }, pending ? '保存中…' : '保存修改'),
         h('button', { type: 'button', className: 'al-btn', onClick: () => { setEditing(false); setDraft(EmptyDraft(item)) }, disabled: pending }, '取消编辑'))
         : h('div', { className: 'al-row', style: { marginTop: '12px' } },
-          h('button', { type: 'button', className: 'al-btn', onClick: () => setEditing(true), disabled: pending }, '编辑'),
+          h('button', { type: 'button', className: 'al-btn', onClick: () => { setFeedback(''); setEditing(true) }, disabled: pending }, '编辑'),
           h('button', {
-            type: 'button', className: 'al-btn', onClick: smartRename, disabled: pending || renaming,
-            title: '使用一次小模型调用，根据成果正文优化标题和摘要',
-          }, renaming ? '重命名中…' : '智能重命名'),
+            type: 'button', className: 'al-btn', onClick: smartOptimize, disabled: pending || optimizing,
+            title: '使用一次受控模型调用，根据成果正文重写标题、核心作用与关键技能（输出上限 260 tokens）',
+          }, optimizing ? '优化中…' : '智能优化'),
           item.status === 'verified'
             ? h('button', { type: 'button', className: 'al-btn', onClick: () => setStatus('draft'), disabled: pending }, '退回草稿')
             : h('button', { type: 'button', className: 'al-btn al-btn-success', onClick: () => setStatus('verified'), disabled: pending }, h(Glyph, { name: 'check', size: 13 }), '标记已验证'),
@@ -680,8 +709,10 @@ window.__ModuleLoader__.load({
       const body = editing ? h('div', null,
         h('label', { className: 'al-field' }, h('span', null, '标题'),
           h('input', { className: 'al-input', value: draft.title, onChange: (event) => setDraft({ ...draft, title: event.target.value }) })),
-        h('label', { className: 'al-field' }, h('span', null, '一句话摘要 / Skill 描述'),
+        h('label', { className: 'al-field' }, h('span', null, '核心作用（一句话）'),
           h('textarea', { className: 'al-textarea', style: { minHeight: '58px' }, value: draft.summary, onChange: (event) => setDraft({ ...draft, summary: event.target.value }) })),
+        h('label', { className: 'al-field' }, h('span', null, '关键技能（逗号分隔，建议 2～4 个）'),
+          h('input', { className: 'al-input', value: draft.keySkills, placeholder: '例如：数据核对、公式改写、报告生成', onChange: (event) => setDraft({ ...draft, keySkills: event.target.value }) })),
         h('label', { className: 'al-field' }, h('span', null, '适用场景'),
           h('input', { className: 'al-input', value: draft.whenToUse, onChange: (event) => setDraft({ ...draft, whenToUse: event.target.value }) })),
         h('div', { className: 'al-row' },
@@ -693,7 +724,7 @@ window.__ModuleLoader__.load({
         h('label', { className: 'al-field' }, h('span', null, item.kind === 'skill' ? 'Skill 正文（Markdown）' : '成果正文（Markdown）'),
           h('textarea', { className: 'al-textarea', style: { minHeight: '260px', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' }, value: draft.content, onChange: (event) => setDraft({ ...draft, content: event.target.value }) })))
         : h('div', null,
-          h('div', { className: 'al-muted' }, item.summary),
+          purposeBox,
           item.whenToUse ? h('div', { className: 'al-muted', style: { marginTop: '6px' } }, `适用场景：${item.whenToUse}`) : null,
           item.requirements ? h('div', { className: 'al-muted', style: { marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '3px' } },
             item.requirements.focus ? h('div', null, `提炼要求：${item.requirements.focus}`) : null,
@@ -721,6 +752,7 @@ window.__ModuleLoader__.load({
         body,
         h('div', { className: 'al-divider' }),
         actions,
+        feedback ? h('div', { className: 'al-banner', style: { marginTop: '12px' } }, feedback) : null,
         modal.duplicate
           ? h('div', { className: 'al-banner', style: { marginTop: '12px' } }, '相同内容已在成果库中，未重复创建。')
           : modal.justCreated && item.status === 'draft'
@@ -745,7 +777,7 @@ window.__ModuleLoader__.load({
           disabled: Boolean(current.busy),
         },
         h('span', { className: 'al-action-title' }, h(Glyph, { name: 'bolt', size: 15 }), '制成 Skill'),
-        h('span', { className: 'al-action-desc' }, '先填写提炼内容、限制与参考范围，再从当前会话提炼 Skill 草稿。受控模型提炼（输出上限 1800 tokens），可自动降级为本地抽取。'),
+        h('span', { className: 'al-action-desc' }, '先填写提炼内容、限制与参考范围，再从当前会话提炼出带「核心作用」与「关键技能」的 Skill 草稿。受控模型输出上限 1800 tokens，可自动降级为本地抽取。'),
         ),
         h('button', {
           type: 'button', className: 'al-action-card',
@@ -753,14 +785,14 @@ window.__ModuleLoader__.load({
           disabled: Boolean(current.busy),
         },
         h('span', { className: 'al-action-title' }, h(Glyph, { name: 'book', size: 15 }), '文本描述成果'),
-        h('span', { className: 'al-action-desc' }, '默认使用受控模型生成清晰的成果名称、摘要并自动分类（输出上限约 500 tokens）；取消下方选项可改用本地抽取（0 模型 token）。'),
+        h('span', { className: 'al-action-desc' }, '默认使用受控模型生成名称、核心作用、关键技能并自动分类（输出上限约 500 tokens）；取消下方选项可改用本地抽取（0 模型 token）。'),
         ),
         h('label', { className: 'al-check' },
           h('input', {
             type: 'checkbox', checked: current.useModelForText,
             onChange: (event) => toggleModelForText(event.target.checked),
           }),
-          '用模型精炼文本成果（推荐；输出上限约 500 tokens，格式异常或名称过弱时可能追加受控调用）'),
+          '用模型精炼文本成果（推荐；输出上限约 500 tokens，格式异常或核心信息过弱时可能追加受控调用）'),
         h('button', {
           type: 'button', className: 'al-action-card', onClick: openLibraryPage,
         },
@@ -834,7 +866,7 @@ window.__ModuleLoader__.load({
           }),
           '严格依据来源内容（会话未提及的步骤、依赖或事实不要自行补全，可标注“待确认”）'),
         h('div', { className: 'al-banner', style: { marginTop: '12px' } },
-          '将调用受控模型（输出上限 1800 tokens，格式异常时最多重试一次；标题或摘要过弱时再优化一次）；相关片段在本地匹配并截取，不额外调用模型。当前对话上下文不会增加消息。'),
+          '将调用受控模型生成 Skill 正文、核心作用与关键技能（输出上限 1800 tokens，格式异常时最多重试一次；信息过弱时再优化一次）；相关片段在本地匹配并截取，不额外调用模型。当前对话上下文不会增加消息。'),
         h('div', { className: 'al-row', style: { justifyContent: 'space-between', marginTop: '14px' } },
           h('button', { type: 'button', className: 'al-btn al-btn-ghost', onClick: back, disabled: Boolean(current.busy) }, '返回'),
           h('button', { type: 'button', className: 'al-btn al-btn-primary', onClick: submit, disabled: Boolean(current.busy) }, '生成 Skill 草稿')))
@@ -849,7 +881,7 @@ window.__ModuleLoader__.load({
       const maxSelected = current.snapshot?.limits?.maxSelectedSkills || 8
       const skills = (current.snapshot?.items || []).filter((item) => item.kind === 'skill' && item.status === 'verified')
       const q = query.trim().toLowerCase()
-      const filtered = skills.filter((item) => !q || `${item.title}\n${item.summary}\n${(item.tags || []).join(' ')}`.toLowerCase().includes(q))
+      const filtered = skills.filter((item) => !q || `${item.title}\n${item.summary}\n${(item.keySkills || []).join(' ')}\n${(item.tags || []).join(' ')}`.toLowerCase().includes(q))
       const atLimit = selectedIds.length >= maxSelected
       return h('div', { className: 'al-modal al-modal-mid', role: 'dialog', 'aria-modal': true, 'aria-label': '选择本会话 Skills' },
         h('div', { className: 'al-modal-head' },
@@ -884,7 +916,8 @@ window.__ModuleLoader__.load({
               }),
               h('span', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 } },
                 h('span', { style: { fontWeight: 620, fontSize: '13px', lineHeight: 1.4 } }, item.title),
-                h('span', { className: 'al-muted' }, item.summary || '（暂无摘要）'),
+                h('span', { className: 'al-muted' }, item.summary || '（暂无核心作用说明）'),
+                h(KeySkills, { skills: item.keySkills, max: 3, label: '关键技能' }),
                 h('span', { className: 'al-row', style: { gap: '5px' } },
                   h(Badge, null, categoryLabel(current.snapshot, item.category)),
                   h('span', { className: 'al-muted' }, `v${item.version} · 正文约 ${item.tokenEstimate ?? 0} tokens`),
@@ -905,9 +938,9 @@ window.__ModuleLoader__.load({
           h('div', null,
             h('h2', { className: 'al-modal-title' }, isSkill ? '正在提炼 Skill 草稿…' : '正在整理文本成果…'),
             h('p', { className: 'al-modal-sub' }, isSkill
-              ? '正在按你填写的提炼要求与限制，参考选定的会话轮次整理 Skill；使用受控模型（输出上限 1800 tokens，格式异常时最多重试一次；弱名称会再优化一次），不可用时降级为本地抽取。当前对话上下文不会增加消息。'
+              ? '正在按你填写的提炼要求与限制，参考选定的会话轮次整理 Skill；使用受控模型生成正文、核心作用与关键技能（输出上限 1800 tokens，格式异常时最多重试一次；信息过弱时再优化一次），不可用时降级为本地抽取。当前对话上下文不会增加消息。'
               : current.useModelForText
-                ? '将使用受控模型生成名称、摘要与分类（输出上限约 500 tokens，格式异常或名称过弱时可能追加调用）。当前对话上下文不会增加消息。'
+                ? '将使用受控模型生成名称、核心作用、关键技能与分类（输出上限约 500 tokens，格式异常或信息过弱时可能追加调用）。当前对话上下文不会增加消息。'
                 : '正在本地抽取当前会话成果，不调用模型、不消耗模型 token。当前对话上下文不会增加消息。'))))
     }
 

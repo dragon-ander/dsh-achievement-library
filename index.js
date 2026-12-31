@@ -45,7 +45,14 @@ export function apply(ctx) {
       // Logging must not hide the original failure.
     }
   })
-  const service = new LibraryService({ ctx, store, ready })
+  const service = new LibraryService({ ctx, store, ready, autoMigrate: true })
+  service.ensureMigrated().catch((error) => {
+    try {
+      ctx.logger?.warn?.(`[achievement-library] 旧成果回填失败：${error?.message || error}`)
+    } catch {
+      // Keep the plugin alive even if logging is unavailable.
+    }
+  })
 
   ctx.tools.register(createLibraryTool(service))
 
